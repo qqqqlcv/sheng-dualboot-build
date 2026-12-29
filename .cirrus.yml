@@ -1,0 +1,11 @@
+task:
+  name: Sheng 65 GiB dual-boot boot (12GB)
+  macos_instance:
+    image: ghcr.io/cirruslabs/macos-tahoe-xcode:latest
+  timeout_in: 240m
+  env:
+    CM_BUILD_DIR: ${CIRRUS_WORKING_DIR}
+  build_script:
+    - bash scripts/ci-macos-dualboot.sh
+  artifacts:
+    path: "delivery/**"
