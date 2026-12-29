@@ -1,0 +1,19 @@
+format_version: '11'
+default_step_lib_source: https://github.com/bitrise-io/bitrise-steplib.git
+project_type: other
+
+workflows:
+  sheng-build:
+    steps:
+    - script@1:
+        title: Build 65 GiB dual-boot boot image
+        inputs:
+        - content: |
+            #!/usr/bin/env bash
+            set -euo pipefail
+            export CM_BUILD_DIR="$BITRISE_SOURCE_DIR"
+            bash scripts/ci-macos-dualboot.sh
+    - deploy-to-bitrise-io@2:
+        title: Publish boot image and installation seed
+        inputs:
+        - deploy_path: delivery
