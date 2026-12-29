@@ -1,0 +1,20 @@
+name: runner-probe
+on:
+  workflow_dispatch:
+    inputs:
+      label:
+        description: macOS runner label to probe
+        required: true
+        default: macos-15
+        type: string
+jobs:
+  probe:
+    runs-on: ${{ inputs.label }}
+    timeout-minutes: 10
+    steps:
+      - name: Show macOS and Xcode versions
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          df -h /
