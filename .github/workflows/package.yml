@@ -173,6 +173,9 @@ jobs:
           fi
           python3 tools/patch_unixnu_sheng.py "${args[@]}"
 
+      - name: configure quiet macOS boot
+        run: python3 tools/apply_quiet_boot.py device
+
       - name: select Xcode
         run: |
           XCODE_DEV=""
