@@ -31,6 +31,14 @@ on:
         description: "UniXNU core ref (empty: match this branch if it exists on UniXNU/UniXNU, else main)"
         type: string
         default: ""
+      nativemetal_ref:
+        description: "NativeMetal ref (empty: stable 2ff51c48)"
+        type: string
+        default: ""
+      sleep_silent:
+        description: "Apply platform-sleep=1 and log=0 (yes/no)"
+        type: string
+        default: "no"
       init_data:
         description: "Create a NEW installation seed if no saved seed exists (macos / iPadOS 27)"
         type: boolean
@@ -79,6 +87,7 @@ jobs:
         id: refs
         env:
           INPUT_UNIXNU_REF: ${{ inputs.unixnu_ref }}
+          INPUT_NATIVEMETAL_REF: ${{ inputs.nativemetal_ref }}
           BRANCH_NAME: ${{ github.ref_name }}
           OS_INPUT: ${{ inputs.os }}
           PAGE_INPUT: ${{ inputs.page_size }}
@@ -97,7 +106,7 @@ jobs:
             fi
           }
           UNIXNU_REF=$(resolve_ref "UniXNU/UniXNU" "${INPUT_UNIXNU_REF:-061e9f2b7545d7fbe5771ced7fb11b8daef902b6}")
-          NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "2ff51c48d99817a3ae586108388e8a3af4cd219b")
+          NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "${INPUT_NATIVEMETAL_REF:-2ff51c48d99817a3ae586108388e8a3af4cd219b}")
           EFFECTIVE_PAGE="$PAGE_INPUT"
           case "$OS_INPUT" in
             macos)
@@ -185,10 +194,27 @@ jobs:
           grep -q "userland/osk" device/porting.toml
           git -C device diff --stat
 
-      - name: verify stable AppleKeyStoreState per-user keybag revision
+      - name: ensure newest AppleKeyStoreState per-user keybag revision
         run: |
           AKS=UniXNU/drivers/AppleKeyStoreState
-          test "$(git -C "$AKS" rev-parse HEAD)" = 25b0619fcd700be9e3d0289c7a6b7404a6f69df5
+          target=25b0619fcd700be9e3d0289c7a6b7404a6f69df5
+          if [ "$(git -C "$AKS" rev-parse HEAD)" != "$target" ]; then
+            git -C "$AKS" fetch --depth 1 origin main
+            git -C "$AKS" checkout --detach FETCH_HEAD
+          fi
+          test "$(git -C "$AKS" rev-parse HEAD)" = "$target"
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('UniXNU/components.toml')
+          text = path.read_text()
+          old = 'f08daaacce161c5eb462c5fc29fc3aded248e1a9'
+          new = '25b0619fcd700be9e3d0289c7a6b7404a6f69df5'
+          if old in text:
+              text = text.replace(old, new)
+              path.write_text(text)
+          if new not in text:
+              raise SystemExit('AppleKeyStoreState revision is not 25b0619')
+          PY
           grep -q 'perUserKeybagEnabled' "$AKS/NativeKeyStoreEvents.cpp"
 
       - name: patch AppleKeyStoreState and board for software SecureToken
@@ -217,6 +243,7 @@ jobs:
           git -C device diff --stat
 
       - name: enable platform sleep and disable kernel UFS logging
+        if: inputs.sleep_silent == 'yes'
         run: |
           git -C device apply --check "$GITHUB_WORKSPACE/tools/sheng-board-stable-sleep-silent.patch"
           git -C device apply "$GITHUB_WORKSPACE/tools/sheng-board-stable-sleep-silent.patch"

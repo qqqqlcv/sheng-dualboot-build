@@ -13,3 +13,16 @@ diff --git a/Platforms/Xiaomi/shengPkg/sheng.dsc b/Platforms/Xiaomi/shengPkg/she
    shengPkg/Drivers/ShengBootMemoryDxe/ShengBootMemoryDxe.inf
    UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
    shengPkg/Drivers/ShengKeyInputDxe/ShengKeyInputDxe.inf
+diff --git a/Silicon/Silicium/SiliciumPkg/Sec/Sec.c b/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
+--- a/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
++++ b/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
+@@ -181,7 +181,9 @@
+ 
+   // Run Library Cconstructors
+   DEBUG ((EFI_D_WARN, "SEC: constructor debug\n"));
++#ifndef MDEPKG_NDEBUG
+   BaseDebugLibSerialPortConstructor ();
++#endif
+   DEBUG ((EFI_D_WARN, "SEC: constructor guided-section\n"));
+   ExtractGuidedSectionLibConstructor ();
+   DEBUG ((EFI_D_WARN, "SEC: constructor mmu\n"));
