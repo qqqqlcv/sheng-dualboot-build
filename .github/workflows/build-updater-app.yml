@@ -1,0 +1,84 @@
+name: build-unixnu-updater
+
+# Builds the Swift/AppKit graphical client from zus12873/UniXNU-Updater at a pinned commit.
+# No upstream modification: source is checked out read-only, then compiled on an Apple Silicon runner.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-updater:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - name: Check out UniXNU-Updater at pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: zus12873/UniXNU-Updater
+          ref: c8c9c8b97bbeb2037faa2d4638bf24eab2c91128
+          path: updater
+          persist-credentials: false
+
+      - name: Show toolchain
+        run: |
+          uname -a
+          uname -m
+          sw_vers
+          swiftc --version
+          xcodebuild -version
+          python3 --version
+
+      - name: Build and sign UniXNU Updater.app
+        working-directory: updater
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/Downloads" dist
+          chmod +x gui/build-app.sh
+          ./gui/build-app.sh
+          APP="gui/build/UniXNU Updater.app"
+          test -x "$APP/Contents/MacOS/UniXNU Updater"
+          file "$APP/Contents/MacOS/UniXNU Updater"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          echo "=== embedded default configuration ==="
+          cat "$APP/Contents/Resources/config.json"
+          ditto -c -k --norsrc --keepParent "$APP" "dist/UniXNU-Updater-App-1.1.0.zip"
+          shasum -a 256 "dist/UniXNU-Updater-App-1.1.0.zip" | tee dist/SHA256SUMS.txt
+          ls -l dist
+          codesign -dv --verbose=4 "$APP" 2>&1 || true
+
+      - name: Upload signed app package
+        uses: actions/upload-artifact@v4
+        with:
+          name: UniXNU-Updater-App-1.1.0
+          path: |
+            updater/dist/UniXNU-Updater-App-1.1.0.zip
+            updater/dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Run offline host tests
+        working-directory: updater
+        env:
+          OTA_TEST_USE_SYNTHETIC: '1'
+        run: |
+          set -o pipefail
+          mkdir -p test-logs
+          rc=0
+          for t in tests/test_ota_modified_config.py tests/test_ota_e2e.py tests/test_ota_acceptance.py; do
+            name=$(basename "$t" .py)
+            echo "::group::${name}"
+            python3 "$t" > "test-logs/${name}.log" 2>&1 || rc=$?
+            tail -n 60 "test-logs/${name}.log" || true
+            echo "::endgroup::"
+          done
+          exit "$rc"
+
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: UniXNU-Updater-test-logs
+          path: updater/test-logs
+          if-no-files-found: ignore
