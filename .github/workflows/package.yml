@@ -92,8 +92,8 @@ jobs:
               echo "main"
             fi
           }
-          UNIXNU_REF=$(resolve_ref "UniXNU/UniXNU" "${INPUT_UNIXNU_REF:-061e9f2b7545d7fbe5771ced7fb11b8daef902b6}")
-          NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "2ff51c48d99817a3ae586108388e8a3af4cd219b")
+          UNIXNU_REF=$(resolve_ref "UniXNU/UniXNU" "${INPUT_UNIXNU_REF:-0f4949e0e7edfdda2d2484a9bd519c00f40348d9}")
+          NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "f9a06cd3717fbd02f7771cde95ddc029b1f439ac")
           EFFECTIVE_PAGE="$PAGE_INPUT"
           case "$OS_INPUT" in
             macos)
@@ -181,6 +181,16 @@ jobs:
           grep -q "userland/osk" device/porting.toml
           git -C device diff --stat
 
+      - name: select latest AppleKeyStoreState per-user keybag revision
+        run: |
+          AKS=UniXNU/drivers/AppleKeyStoreState
+          git -C "$AKS" fetch --depth 1 origin main
+          git -C "$AKS" checkout --detach FETCH_HEAD
+          test "$(git -C "$AKS" rev-parse HEAD)" = 25b0619fcd700be9e3d0289c7a6b7404a6f69df5
+          sed -i 's/f08daaacce161c5eb462c5fc29fc3aded248e1a9/25b0619fcd700be9e3d0289c7a6b7404a6f69df5/g' UniXNU/components.toml
+          grep -q 'revision = "25b0619' UniXNU/components.toml
+          grep -q 'perUserKeybagEnabled' "$AKS/NativeKeyStoreEvents.cpp"
+
       - name: patch AppleKeyStoreState and board for software SecureToken
         run: |
           git -C UniXNU/drivers/AppleKeyStoreState apply --check "$GITHUB_WORKSPACE/tools/sheng-aks-securetoken.patch"
@@ -198,6 +208,13 @@ jobs:
           git -C uefi-sheng apply "$GITHUB_WORKSPACE/tools/sheng-uefi-no-debug.patch"
           grep -q 'TARGET) == DEBUG' uefi-sheng/Platforms/Xiaomi/shengPkg/sheng.dsc
           git -C uefi-sheng diff --stat
+
+      - name: disable kernel debug output on macOS
+        run: |
+          git -C device apply --check "$GITHUB_WORKSPACE/tools/sheng-board-quiet-kernel.patch"
+          git -C device apply "$GITHUB_WORKSPACE/tools/sheng-board-quiet-kernel.patch"
+          grep -q '"debug=0"' device/board.toml
+          git -C device diff --stat
 
       - name: select Xcode
         run: |
