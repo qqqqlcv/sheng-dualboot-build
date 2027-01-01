@@ -187,7 +187,16 @@ jobs:
           git -C "$AKS" fetch --depth 1 origin main
           git -C "$AKS" checkout --detach FETCH_HEAD
           test "$(git -C "$AKS" rev-parse HEAD)" = 25b0619fcd700be9e3d0289c7a6b7404a6f69df5
-          sed -i 's/f08daaacce161c5eb462c5fc29fc3aded248e1a9/25b0619fcd700be9e3d0289c7a6b7404a6f69df5/g' UniXNU/components.toml
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('UniXNU/components.toml')
+          text = path.read_text()
+          old = 'f08daaacce161c5eb462c5fc29fc3aded248e1a9'
+          new = '25b0619fcd700be9e3d0289c7a6b7404a6f69df5'
+          if text.count(old) != 1:
+              raise SystemExit('expected exactly one old AppleKeyStoreState revision')
+          path.write_text(text.replace(old, new))
+          PY
           grep -q 'revision = "25b0619' UniXNU/components.toml
           grep -q 'perUserKeybagEnabled' "$AKS/NativeKeyStoreEvents.cpp"
 
