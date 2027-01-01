@@ -92,8 +92,8 @@ jobs:
               echo "main"
             fi
           }
-          UNIXNU_REF=$(resolve_ref "UniXNU/UniXNU" "$INPUT_UNIXNU_REF")
-          NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "")
+          UNIXNU_REF=$(resolve_ref "UniXNU/UniXNU" "${INPUT_UNIXNU_REF:-061e9f2b7545d7fbe5771ced7fb11b8daef902b6}")
+          NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "2ff51c48d99817a3ae586108388e8a3af4cd219b")
           EFFECTIVE_PAGE="$PAGE_INPUT"
           case "$OS_INPUT" in
             macos)
@@ -134,7 +134,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU-sheng
-          ref: main
+          ref: d08f67e108e3a123ad42b42c308fbc417da20951
           path: device
           submodules: recursive
       - uses: actions/checkout@v4
@@ -172,6 +172,14 @@ jobs:
             args+=(--data-gib "$INPUT_DATA_GIB")
           fi
           python3 tools/patch_unixnu_sheng.py "${args[@]}"
+
+      - name: patch UniXNU-sheng for the on-screen keyboard
+        run: |
+          git -C device apply --check "$GITHUB_WORKSPACE/tools/sheng-osk-port.patch"
+          git -C device apply "$GITHUB_WORKSPACE/tools/sheng-osk-port.patch"
+          test -f device/userland/osk/unixnu-osk.m
+          grep -q "userland/osk" device/porting.toml
+          git -C device diff --stat
 
       - name: select Xcode
         run: |

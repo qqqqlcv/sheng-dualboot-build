@@ -1,0 +1,2528 @@
+diff --git a/package/KeyboardProbe.cpp b/package/KeyboardProbe.cpp
+--- a/package/KeyboardProbe.cpp
++++ b/package/KeyboardProbe.cpp
+@@ -25,6 +25,9 @@
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <IOKit/IODeviceMemory.h>
+ #include <IOKit/IOService.h>
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++#include <IOKit/IOMessage.h>
++#endif
+ #include <libkern/c++/OSSharedPtr.h>
+ #include <libkern/c++/OSMetaClass.h>
+ #include <kern/thread.h>
+@@ -570,6 +573,20 @@
+         IOLog("sheng keyboard: cover authentication round ended by the %s (gen %u, stage %u)\n", why, gen, roundStage);
+ }
+ 
++// Whether the cover is on, for user space: the macOS on-screen keyboard (userland/osk) shows the touch keyboard while the cover
++// is off. A cover with no property has not answered yet; the job gives it five seconds and then lets the user type anyway.
++// The property lives on the persistent ShengKeyboardCover HID device and is only published on macOS, where the job runs.
++void publishCoverAttached(bool attached) {
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++    static const char kKey[] = "keyboard-cover-attached";   // userland/osk/OskPolicy.h OSK_COVER_KEY
++    if (!gKb || !gKb->hid) return;
++    gKb->hid->setProperty(kKey, attached);
++    gKb->hid->messageClients(kIOMessageServicePropertyChange, const_cast<char *>(kKey));
++#else
++    (void)attached;
++#endif
++}
++
+ void attachCover() {
+     Keyboard *kb = gKb;
+     const uint64_t now = nowMs();
+@@ -583,6 +600,7 @@
+     if (!kb->hid) kb->hid = createHid();
+     if (kb->hid) sheng_keyboard_cover_enable(kb->hid, kb->inputEnabled);
+     else bump(8, 1 << 24);
++    publishCoverAttached(true);
+     kb->service.keepalive = now;
+     if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(1);
+     native_keyboard_stats[8] = (native_keyboard_stats[8] & ~0xff) + 0x100 + 1;
+@@ -597,6 +615,7 @@
+     endRound("detach");               // a token still owed to the round is dropped when it comes
+     releaseInputs();
+     if (kb->hid) sheng_keyboard_cover_enable(kb->hid, false);
++    publishCoverAttached(false);
+     if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(0);
+     // Keep kb->hid persistent across cover detach/re-attach so WindowServer/systemsettingsagent never churns.
+     native_keyboard_stats[8] = native_keyboard_stats[8] & ~0xff;
+diff --git a/scripts/build-wifi-userspace.py b/scripts/build-wifi-userspace.py
+--- a/scripts/build-wifi-userspace.py
++++ b/scripts/build-wifi-userspace.py
+@@ -1,8 +1,9 @@
+ #!/usr/bin/env python3
+-"""Stage the native supplicant and its launchd job for the existing Data addon.
++"""Stage the native supplicant, the on-screen keyboard and their launchd jobs for the existing Data addon.
+ 
+-ios27: the job joins the launchd cache (the runtime merges daemons/). macos27: the job is a plist of /Library/LaunchDaemons
+-(daemons_prefix in the report), which launchd loads itself, and the supplicant runs from /private/var/ngpu/bin."""
++ios27: the job joins the launchd cache (the runtime merges daemons/). macos27: the jobs and the touch keyboard application are
++files of /Library (daemons_prefix in the report), which launchd loads itself; the supplicant runs from /private/var/ngpu/bin.
++The on-screen keyboard is userland/osk, ported from Dimerry/UniXNU-liuqin (scripts/liuqin_osk.py)."""
+ import argparse
+ import hashlib
+ import json
+@@ -15,6 +16,8 @@
+ import sys
+ import tempfile
+ import urllib.request
++
++import sheng_osk
+ 
+ root = Path(__file__).resolve().parents[1]
+ parser = argparse.ArgumentParser(description=__doc__)
+@@ -110,11 +113,17 @@
+     "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 3, "UserName": "root",
+     "Umask": 0o77, "ProcessType": "Interactive"}
+ # -s: warnings and errors go to syslog, so logd keeps them in its bounded store; no log file grows on Data.
+-(out / "daemons/org.unixnu.wifi.supplicant.plist").write_bytes(plistlib.dumps(job))
++job_dir = out / ("daemons/LaunchDaemons" if macos else "daemons")
++job_dir.mkdir(parents=True, exist_ok=True)
++(job_dir / "org.unixnu.wifi.supplicant.plist").write_bytes(plistlib.dumps(job))
++if macos:
++    # The launch agent and the Input Method application are files of /Library too; the binaries in the addon join the owner
++    # trust cache when the runtime packages it (scripts/build-boot-runtime.py, addon_hashes).
++    sheng_osk.stage(out, out / "bin", out / "daemons", args.page_size)
+ files = [path for name in ("bin", "etc/wifi", "daemons", "firmware") for path in sorted((out / name).rglob("*")) if path.is_file()]
+ (out / "report.json").write_text(json.dumps({"built": True, "target": args.target,
+     "cdhash": match[1], "hardware_verified": False, "firmware_prefix": firmware_prefix,
+-    "daemons_prefix": "Library/LaunchDaemons" if macos else "daemons",
++    "daemons_prefix": "Library" if macos else "daemons",
+     "files": {str(path.relative_to(out)): hashlib.sha256(path.read_bytes()).hexdigest() for path in files},
+     "supplicant": json.loads((component / f"out/wpa-{supplicant_target}/report.json").read_text())}, indent=2) + "\n")
+ print(f"staged signed native Wi-Fi service: {out}; CDHash {match[1]}")
+diff --git a/porting.toml b/porting.toml
+--- a/porting.toml
++++ b/porting.toml
+@@ -859,11 +859,11 @@
+ id = "keyboard"
+ status = "device-verified"
+ components = []
+-paths = ["package/Keyboard*", "package/Wn8030*", "package/tests/wn8030*", "scripts/check-wn8030-host.py", "package/tests/keyboard*", "scripts/check-keyboard-*-host.py", "scripts/build-gop-legacy-display-27.py", "package/LidClamshell.h", "package/QcomDevAuth.cpp", "package/QcomTeeWire.h", "package/QcomTeeMsg*", "package/ShengDevauth*", "package/ShengRpmb*", "package/tests/qcom_tee_wire_host.c", "package/tests/devauth*", "package/tests/qcomtee*", "scripts/check-qcom-tee-wire-host.py", "scripts/check-devauth-host.py", "scripts/check-qcomtee-host.py", "scripts/check-log-formats.py", "scripts/stage-devauth-firmware.py"]
++paths = ["package/Keyboard*", "package/Wn8030*", "package/tests/wn8030*", "scripts/check-wn8030-host.py", "package/tests/keyboard*", "scripts/check-keyboard-*-host.py", "scripts/build-gop-legacy-display-27.py", "package/LidClamshell.h", "package/QcomDevAuth.cpp", "package/QcomTeeWire.h", "package/QcomTeeMsg*", "package/ShengDevauth*", "package/ShengRpmb*", "package/tests/qcom_tee_wire_host.c", "package/tests/devauth*", "package/tests/qcomtee*", "scripts/check-qcom-tee-wire-host.py", "scripts/check-devauth-host.py", "scripts/check-qcomtee-host.py", "scripts/check-log-formats.py", "scripts/stage-devauth-firmware.py", "userland/osk/**", "scripts/sheng_osk.py", "scripts/check-osk-host.py", "scripts/build-wifi-userspace.py"]
+ inputs = ["Nanosic WN8030 keyboard controller on I2C9 (QUP2 SE1 at 0x884000, client 0x4c, GIC SPI 583); interrupt GPIO 62, reset GPIO 58, sleep GPIO 57, status GPIO 56, supplies vreg_l12b_1p8 and vreg_l13b_3p3, from sm8550-xiaomi-sheng.dts of https://github.com/ianchb/sm8550-mainline.", "Lid and tablet-mode hall sensors on GPIO 171 and 172, active low.", "The controller RAM image nanosic/MCU_Upgrade.bin pinned in proprietary-files.txt.", "SmartCoverServiceFilter.plugin and the IOHIDFamily-2238.120.5 event driver of iPadOS 27.0.1 (24A446)."]
+ configuration = ["keyboard=1 starts the driver. keyboard-khz selects 1000 (default), 400 or 100 kHz; keyboard-backlight sets the backlight from 0 (default) to 100.", "The supplies use active TCS 2 of the apps RSC under AppsSmmuLock, as the microphone and USB rails do.", "The iPadOS 27 build compiles KeyboardCover.cpp with the source interface command of NativeHidInput and embeds the pinned image."]
+-procedure = ["Run scripts/extract-files.py --section Keyboard before building.", "Run scripts/check-wn8030-host.py, scripts/check-qcom-tee-wire-host.py, scripts/check-keyboard-cover-host.py, scripts/check-keyboard-service-host.py and scripts/check-geni-i2c-host.py.", "Boot with the cover attached, verify MiAuth completion past 10 minutes without lockout, type, use the touchpad, fold the cover behind the tablet, close it and detach it, then read the K and KA rows of the boot log."]
+-findings = ["Without MiAuth, the WN8012 keyboard cover retries 0x24 eight times at ~60 s intervals (~7.5 to 8 minutes) and then stops emitting 0x05 keyboard reports while keepalive and accelerometer frames continue. QcomDevAuth.cpp authenticates the cover asynchronously over Qualcomm QTEE SMCInvoke, SHMBridge, a UFS RPMB listener (service 0x2000 over ShengUfs W-LUN 0xC4) and the pinned devauth.mbn TA staged into /private/var/ngpu/firmware/qcom/sm8550/sheng/devauth.mbn; on macOS 27.3 hardware (2026-11-21) the handshake completed (ta_status 0xaa00000d, rpmb read err=0), 0x24 retries stopped immediately, and typing remained responsive past 40 minutes.", "The shared macOS display archive compiles battery authentication alongside the keyboard, display and USB services. Battery authentication requests use the existing serialized battery-manager queue.", "The macOS pointer sends raw controller displacement at a declared 828 counts/inch. Every nonzero single-count sample, including diagonal motion, reaches HID; only unchanged reports are suppressed. Scroll remains 48 counts per step.", "Each HID device owns one 21-byte input buffer, serialized by its command gate. Synchronous report consumers finish before reuse; recursive submissions are rejected. Stop prevents further input, and free removes the gate and releases the buffer.", "The worker drains at most 16 frames before servicing control deadlines. Failed reads retain their pending interrupt and retry after 100 ms. Failed keepalive commands wake the controller through its sleep GPIO; three consecutive read or control failures release input and reload firmware, with failed reloads backing off to 32 s. Idle alone never triggers a reset. A 12 s frame poll catches missed controller edges; a 1 s hall poll repairs missed gate changes.", "Cover attach/detach queues Xiaomi battery property 0xe4 through the battery work loop.", "keyboard-lone=1 keeps a report's only touching contact although the controller gives it no confidence; two or more such contacts are still lifted as resting hands. Not yet run on hardware.", "On macOS the touchpad is dead while its reports carry only touching contacts without confidence (3 to 28 s at first use); cause unknown, the KP rows record such reports. The pointer takes movement only between reports with the same contact ids and keeps a click's button until release.", "On macOS 27.3 the cover is a keyboard and a pointer: no Keyboard Power input (macOS reads it as the power key held down) and the touchpad as relative motion, scroll steps and two buttons (wn8030_pointer_report). On the tablet the keys work, macOS's keyboard setup completes and the pointer moves in the right directions (macOS 27.3, 2026-11-10); scrolling and the buttons were not reported on.", "keyboard=1 is in the macOS 27.3 kernel arguments; the cover enumerates there as an I2C HID keyboard.", "The boot ROM answers id 0xc8 in state 0, takes a 65-byte header (state 1), 99 data blocks of up to 503 bytes, a verify command (state 3) and a boot command. The image header's ram_code_checksum is the byte sum of the 49756 code bytes; the header command carries their 32-bit word sum.", "Controller frames start with 0x57 and byte 3 names the content: report 5 keyboard, 6 consumer, 0x19 touchpad, 0x22 to 0x24 vendor messages (0xa2 attach state, 0x64 accelerometer, 0x24, 0x31 and 0x32 authentication).", "SmartCoverServiceFilter matches a service whose usage pairs include Touch Pad, Finger and Keyboard and whose transport does not contain test, and it needs SurfaceDimensions. IOHIDDevice lists only Application and Physical collections as usage pairs, so the fingers are Physical collections of one device.", "The event driver's SurfaceDimensions conversion handles only centimetre units (0x11); the touchpad X and Y extents are 9.35 and 5.55 cm.", "Keyboard Power (page 7, usage 0x66) as a feature and an input element sets KeyboardEnabled, which decides whether the system shows the on-screen keyboard.", "Every I2C transfer runs from the engine interrupt. The keyboard thread sleeps until a controller, hall or engine event or the 12 s keep-awake deadline.", "The controller's touchpad Y grows toward the hinge; the driver sends 2031 minus Y.", "SmartCoverServiceFilter aborts backboardd (index past the end of the hand event's children) when a touching contact with Touch Valid 0 is the last child. The driver sends such palms as lifted.", "While a finger moves, the controller sends about 20 touchpad frames per second at both 100 kHz and 1 MHz.", "build-gop-legacy-display-27.py records the macOS SoftwareAES sources in its archive fingerprint; the keyboard cover objects and vtable bindings are unchanged.", "scripts/build-gop-legacy-display-27.py includes AppleARMBacklight.cpp, ShengBattery.cpp and ShengBattmgr.c alongside keyboard sources in its archive fingerprint.", "Kept existing keyboard and HID input wiring unchanged while extending scripts/build-gop-legacy-display-27.py with the M4.8 direct-scanout display headers.", "The shared board builder hashes CpuFreqSnapshot.h with board inputs; this dependency update does not change keyboard behavior.", "scripts/build-gop-legacy-display-27.py compiles WifiAwdl.cpp and hashes WifiAwdl*.h and WifiLogExport.h into the macOS archive fingerprint; keyboard behavior is unchanged.", "Ported native built-in Apple MTCompactV7 multitouch trackpad split (ShengTrackpadCover) and WN8030 cover MIAUTH authentication and link recovery with host unit tests.", "scripts/package.sh runs scripts/extract-files.py via the @fetch mirror by default so pinned nanosic/MCU_Upgrade.bin is staged automatically, while build-gop-legacy-display-27.py also supports UNIXNU_ALLOW_MISSING_FIRMWARE=1 for --skip-extract builds.", "scripts/build-gop-legacy-display-27.py compiles WifiAwdl.cpp unconditionally alongside board objects; keyboard driver objects are unchanged.", "scripts/build-gop-legacy-display-27.py compiles LegacyDisplaySupport27.c on non-macOS builds so KeyboardProbe.cpp and FingerprintProbe.cpp link cleanly without macOS ShengDevauth objects.", "scripts/build-gop-legacy-display-27.py compiles board objects with -Os for prelink __TEXT_EXEC headroom; keyboard driver behavior is unchanged.", "Removed --skip-extract from CI packaging so real MCU_Upgrade.bin firmware (82524 bytes) is embedded for KeyboardProbe.cpp.", "build-gop-legacy-display-27.py hooks QcomCamera (gated by cam=1); keyboard cover paths are unchanged.", "Updated QcomCamera to 9b42272 (aligned sensor reset delays, link frequencies, and default exposure/gain) and wired pure-kernel Virtual UVC 1.1 (build-sheng-uvc.py, usb-uvc-26C5035r.json, ShengVirtualUvc.cpp, default-on macOS CameraProbe.cpp, cameracaptured re-enabled on macOS in BootWatchdogPolicy.c, policy host tests updated); existing subsystems are unchanged.", "Deferred IOMobileFramebufferLegacy original-bindings.S emission in scripts/build-gop-legacy-display-27.py for ShengExternalDisplay inherited slots; keyboard driver objects are unchanged.", "Added weak GopFramebuffer backlight hook stubs in scripts/build-gop-legacy-display-27.py for static arm64e kernel links; keyboard driver objects are unchanged.", "Switched GopFramebuffer backlight hook stubs in scripts/build-gop-legacy-display-27.py to strong symbols for XnuPrelink compatibility; keyboard driver objects are unchanged.", "Gated planar IOSurface fallback stubs in scripts/build-gop-legacy-display-27.py on fixture bindings instead of XNU_TARGET_OS_OSX; keyboard driver objects are unchanged."]
++procedure = ["Run scripts/extract-files.py --section Keyboard before building.", "Run scripts/check-wn8030-host.py, scripts/check-qcom-tee-wire-host.py, scripts/check-keyboard-cover-host.py, scripts/check-keyboard-service-host.py, scripts/check-geni-i2c-host.py and scripts/check-osk-host.py.", "Boot with the cover attached, verify MiAuth completion past 10 minutes without lockout, type, use the touchpad, fold the cover behind the tablet, close it and detach it, then read the K and KA rows of the boot log."]
++findings = ["Without MiAuth, the WN8012 keyboard cover retries 0x24 eight times at ~60 s intervals (~7.5 to 8 minutes) and then stops emitting 0x05 keyboard reports while keepalive and accelerometer frames continue. QcomDevAuth.cpp authenticates the cover asynchronously over Qualcomm QTEE SMCInvoke, SHMBridge, a UFS RPMB listener (service 0x2000 over ShengUfs W-LUN 0xC4) and the pinned devauth.mbn TA staged into /private/var/ngpu/firmware/qcom/sm8550/sheng/devauth.mbn; on macOS 27.3 hardware (2026-11-21) the handshake completed (ta_status 0xaa00000d, rpmb read err=0), 0x24 retries stopped immediately, and typing remained responsive past 40 minutes.", "The shared macOS display archive compiles battery authentication alongside the keyboard, display and USB services. Battery authentication requests use the existing serialized battery-manager queue.", "The macOS pointer sends raw controller displacement at a declared 828 counts/inch. Every nonzero single-count sample, including diagonal motion, reaches HID; only unchanged reports are suppressed. Scroll remains 48 counts per step.", "Each HID device owns one 21-byte input buffer, serialized by its command gate. Synchronous report consumers finish before reuse; recursive submissions are rejected. Stop prevents further input, and free removes the gate and releases the buffer.", "The worker drains at most 16 frames before servicing control deadlines. Failed reads retain their pending interrupt and retry after 100 ms. Failed keepalive commands wake the controller through its sleep GPIO; three consecutive read or control failures release input and reload firmware, with failed reloads backing off to 32 s. Idle alone never triggers a reset. A 12 s frame poll catches missed controller edges; a 1 s hall poll repairs missed gate changes.", "Cover attach/detach queues Xiaomi battery property 0xe4 through the battery work loop.", "keyboard-lone=1 keeps a report's only touching contact although the controller gives it no confidence; two or more such contacts are still lifted as resting hands. Not yet run on hardware.", "On macOS the touchpad is dead while its reports carry only touching contacts without confidence (3 to 28 s at first use); cause unknown, the KP rows record such reports. The pointer takes movement only between reports with the same contact ids and keeps a click's button until release.", "On macOS 27.3 the cover is a keyboard and a pointer: no Keyboard Power input (macOS reads it as the power key held down) and the touchpad as relative motion, scroll steps and two buttons (wn8030_pointer_report). On the tablet the keys work, macOS's keyboard setup completes and the pointer moves in the right directions (macOS 27.3, 2026-11-10); scrolling and the buttons were not reported on.", "keyboard=1 is in the macOS 27.3 kernel arguments; the cover enumerates there as an I2C HID keyboard.", "The boot ROM answers id 0xc8 in state 0, takes a 65-byte header (state 1), 99 data blocks of up to 503 bytes, a verify command (state 3) and a boot command. The image header's ram_code_checksum is the byte sum of the 49756 code bytes; the header command carries their 32-bit word sum.", "Controller frames start with 0x57 and byte 3 names the content: report 5 keyboard, 6 consumer, 0x19 touchpad, 0x22 to 0x24 vendor messages (0xa2 attach state, 0x64 accelerometer, 0x24, 0x31 and 0x32 authentication).", "SmartCoverServiceFilter matches a service whose usage pairs include Touch Pad, Finger and Keyboard and whose transport does not contain test, and it needs SurfaceDimensions. IOHIDDevice lists only Application and Physical collections as usage pairs, so the fingers are Physical collections of one device.", "The event driver's SurfaceDimensions conversion handles only centimetre units (0x11); the touchpad X and Y extents are 9.35 and 5.55 cm.", "Keyboard Power (page 7, usage 0x66) as a feature and an input element sets KeyboardEnabled, which decides whether the system shows the on-screen keyboard.", "Every I2C transfer runs from the engine interrupt. The keyboard thread sleeps until a controller, hall or engine event or the 12 s keep-awake deadline.", "The controller's touchpad Y grows toward the hinge; the driver sends 2031 minus Y.", "SmartCoverServiceFilter aborts backboardd (index past the end of the hand event's children) when a touching contact with Touch Valid 0 is the last child. The driver sends such palms as lifted.", "While a finger moves, the controller sends about 20 touchpad frames per second at both 100 kHz and 1 MHz.", "build-gop-legacy-display-27.py records the macOS SoftwareAES sources in its archive fingerprint; the keyboard cover objects and vtable bindings are unchanged.", "scripts/build-gop-legacy-display-27.py includes AppleARMBacklight.cpp, ShengBattery.cpp and ShengBattmgr.c alongside keyboard sources in its archive fingerprint.", "Kept existing keyboard and HID input wiring unchanged while extending scripts/build-gop-legacy-display-27.py with the M4.8 direct-scanout display headers.", "The shared board builder hashes CpuFreqSnapshot.h with board inputs; this dependency update does not change keyboard behavior.", "scripts/build-gop-legacy-display-27.py compiles WifiAwdl.cpp and hashes WifiAwdl*.h and WifiLogExport.h into the macOS archive fingerprint; keyboard behavior is unchanged.", "Ported native built-in Apple MTCompactV7 multitouch trackpad split (ShengTrackpadCover) and WN8030 cover MIAUTH authentication and link recovery with host unit tests.", "scripts/package.sh runs scripts/extract-files.py via the @fetch mirror by default so pinned nanosic/MCU_Upgrade.bin is staged automatically, while build-gop-legacy-display-27.py also supports UNIXNU_ALLOW_MISSING_FIRMWARE=1 for --skip-extract builds.", "scripts/build-gop-legacy-display-27.py compiles WifiAwdl.cpp unconditionally alongside board objects; keyboard driver objects are unchanged.", "scripts/build-gop-legacy-display-27.py compiles LegacyDisplaySupport27.c on non-macOS builds so KeyboardProbe.cpp and FingerprintProbe.cpp link cleanly without macOS ShengDevauth objects.", "scripts/build-gop-legacy-display-27.py compiles board objects with -Os for prelink __TEXT_EXEC headroom; keyboard driver behavior is unchanged.", "Removed --skip-extract from CI packaging so real MCU_Upgrade.bin firmware (82524 bytes) is embedded for KeyboardProbe.cpp.", "build-gop-legacy-display-27.py hooks QcomCamera (gated by cam=1); keyboard cover paths are unchanged.", "Updated QcomCamera to 9b42272 (aligned sensor reset delays, link frequencies, and default exposure/gain) and wired pure-kernel Virtual UVC 1.1 (build-sheng-uvc.py, usb-uvc-26C5035r.json, ShengVirtualUvc.cpp, default-on macOS CameraProbe.cpp, cameracaptured re-enabled on macOS in BootWatchdogPolicy.c, policy host tests updated); existing subsystems are unchanged.", "Deferred IOMobileFramebufferLegacy original-bindings.S emission in scripts/build-gop-legacy-display-27.py for ShengExternalDisplay inherited slots; keyboard driver objects are unchanged.", "Added weak GopFramebuffer backlight hook stubs in scripts/build-gop-legacy-display-27.py for static arm64e kernel links; keyboard driver objects are unchanged.", "Switched GopFramebuffer backlight hook stubs in scripts/build-gop-legacy-display-27.py to strong symbols for XnuPrelink compatibility; keyboard driver objects are unchanged.", "Gated planar IOSurface fallback stubs in scripts/build-gop-legacy-display-27.py on fixture bindings instead of XNU_TARGET_OS_OSX; keyboard driver objects are unchanged.", "On macOS, ShengKeyboardCover now publishes keyboard-cover-attached on its persistent HID device at cover attach and detach (KeyboardProbe.cpp). userland/osk, ported from Dimerry/UniXNU-liuqin c1302ca (OnePlus Pad 2 Pro 0.16.0), chooses the system Accessibility Keyboard or its own TouchKeyboard from that state. scripts/sheng_osk.py builds unixnu-osk and the Input Method application for the /Library runtime addon; the Wi-Fi userspace stage reports Library as its daemon prefix on macOS. The OSK policy and TouchKeys host tests pass. No image has been built or booted with these changes yet."]
+ completion = ["Keys, consumer keys and the touchpad reach iPadOS, with touchpad gestures from SmartCoverServiceFilter.", "Folding the cover behind the tablet or closing it releases input and shows the on-screen keyboard; attaching and detaching create and remove the device."]
+ limits = ["The pointer hitches about once a second while moving; the cause is not known.", "The tablet accelerometer is not available, so only the hall sensors gate input, not the hinge angle.", "The mic mute LED is not synchronized, and the backlight is a fixed level.", "Raw pointer motion, buffer reuse, battery synchronization and communication recovery have host coverage; their effect on the reported macOS charging and idle failures is not yet measured on hardware.", "Controller suspend and resume are not implemented."]
+ next_action = ["Measure diagonal pointer cadence, charging at boot and keyboard/touchpad response after extended idle with the recovery image.", "Implement controller suspend and resume."]
+diff --git a/scripts/sheng_osk.py b/scripts/sheng_osk.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/sheng_osk.py
+@@ -0,0 +1,83 @@
++"""Build the on-screen keyboards' programs (userland/osk): what the tablet types with while neither the keyboard cover nor another keyboard
++is there. Ported from Dimerry/UniXNU-liuqin's scripts/liuqin_osk.py; the sources are the ones that repository carries, originally from
++yzddmr6/onepluspad-2pro-macos 0.16.0 (99d7077).
++
++unixnu-osk decides which keyboard there is. After the login it is TouchKeyboard.m, an input method of the palette kind that the system tells
++of every focus change: it comes up from the bottom when a text has the focus and goes away when none has. On the lock screen, where no input
++method hears of a focus, a touch or a button in the corner raises it, in a window space above the lock screen's. At the login window, and
++wherever the touch keyboard is not there, it is the system's own Accessibility Keyboard. The settings call for that one is private to the
++system's accessibility code, hence the job's entitlements, which UniversalAccessControl.app has too: the first is asked for by the call that
++starts the keyboard's program, the second is for writing com.apple.universalaccess. In start 14 the job had only the first; the program ran
++and showed no keyboard.
++
++The application goes to /Library/Input Methods, where the system looks for input methods. It types through a HID keyboard that it creates.
++Its first entitlement is IOHIDFamily's condition for that. The second is the consent to post events, which macOS asks for too when the
++application opens the driver; the system's own keyboard gets it by the same entitlement. In start 16 the application had only the first: the
++driver could not be opened (0xe00002e2, "kTCCServicePostEvent would require prompt"), and the system's keyboard stayed."""
++from pathlib import Path
++import plistlib
++import shutil
++import subprocess
++
++SOURCE = Path(__file__).resolve().parents[1] / 'userland/osk'
++LABEL = 'org.unixnu.osk'
++# The system takes only an identifier with .inputmethod. in it for an input method's.
++KEYBOARD_ID = 'org.unixnu.inputmethod.touchkeyboard'
++KEYBOARD = 'UnixNUTouchKeyboard'
++JOB_RIGHTS = {'com.apple.private.accessibility.visuals': True, 'com.apple.private.security.storage.universalaccess': True}
++KEYBOARD_RIGHTS = {'com.apple.developer.hid.virtual.device': True, 'com.apple.private.tcc.allow': ['kTCCServicePostEvent']}
++APPLICATION = f'Input Methods/{KEYBOARD}.app'   # below /Library
++TITLE = {'en': 'On-Screen Keyboard', 'zh-Hans': '屏幕键盘'}
++VERSION = '1.0'
++
++
++def compile_program(source, target, binary, *frameworks):
++    binary.parent.mkdir(parents=True, exist_ok=True)
++    subprocess.run(['xcrun', '--sdk', 'macosx', 'clang', '-target', target, '-Wall', '-Wextra', '-Werror', '-O2', '-fobjc-arc', '-fblocks',
++                    f'-DTOUCH_KEYBOARD_ID="{KEYBOARD_ID}"', f'-DTOUCH_KEYBOARD_PRODUCT="{KEYBOARD}"',
++                    f'-DTOUCH_KEYBOARD_APP="/Library/{APPLICATION}"', '-Wl,-fatal_warnings', SOURCE / source,
++                    *(word for name in ('AppKit', 'Carbon', 'CoreFoundation', 'CoreGraphics', 'Foundation', 'IOKit', *frameworks)
++                      for word in ('-framework', name)), '-o', binary], check=True)
++    binary.chmod(0o755)
++
++
++def sign(target, page_size, entitlements, *options):
++    subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', str(page_size), *options, '--entitlements', entitlements, target],
++                   check=True)
++    subprocess.run(['codesign', '--verify', '--strict', target], check=True)
++
++
++def rights(work, name, entitlements):
++    path = Path(work) / f'{name}.entitlements.plist'
++    path.write_bytes(plistlib.dumps(entitlements))
++    return path
++
++
++def stage(work, binaries, library, page_size, target='arm64e-apple-macos27.0'):
++    """Put the signed job into binaries, and its plist and the keyboard's application into library, which becomes /Library."""
++    binary = Path(binaries) / 'unixnu-osk'
++    compile_program('unixnu-osk.m', target, binary)
++    sign(binary, page_size, rights(work, 'osk', JOB_RIGHTS), '--identifier', LABEL)
++    plist = SOURCE / f'{LABEL}.plist'
++    job = plistlib.loads(plist.read_bytes())
++    if job['Label'] != LABEL or job['ProgramArguments'] != [f'/private/var/ngpu/bin/{binary.name}']:
++        raise SystemExit(f'{plist}: unexpected label or program')
++    agents = Path(library) / 'LaunchAgents'
++    agents.mkdir(parents=True, exist_ok=True)
++    shutil.copyfile(plist, agents / plist.name)
++    (agents / plist.name).chmod(0o644)
++
++    application = Path(library) / APPLICATION
++    shutil.rmtree(application, ignore_errors=True)
++    compile_program('TouchKeyboard.m', target, application / 'Contents/MacOS' / KEYBOARD, 'InputMethodKit', 'QuartzCore')
++    info = dict(CFBundleDevelopmentRegion='en', CFBundleDisplayName=TITLE['en'], CFBundleExecutable=KEYBOARD, CFBundleIdentifier=KEYBOARD_ID,
++                CFBundleName=TITLE['en'], CFBundlePackageType='APPL', CFBundleInfoDictionaryVersion='6.0', CFBundleVersion=VERSION,
++                CFBundleShortVersionString=VERSION, LSMinimumSystemVersion='27.0', LSUIElement=True, InputMethodType='palette',
++                ComponentInvisibleInSystemUI=True, InputMethodConnectionName=f'{KEYBOARD_ID}_Connection',
++                InputMethodServerControllerClass='TouchKeyboardController', tsInputMethodCharacterRepertoireKey=['Latn'])
++    (application / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
++    for language, title in TITLE.items():
++        strings = application / f'Contents/Resources/{language}.lproj/InfoPlist.strings'
++        strings.parent.mkdir(parents=True)
++        strings.write_bytes(plistlib.dumps({'CFBundleDisplayName': title, 'CFBundleName': title}))
++    sign(application, page_size, rights(work, 'touch-keyboard', KEYBOARD_RIGHTS))
+diff --git a/scripts/check-osk-host.py b/scripts/check-osk-host.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/check-osk-host.py
+@@ -0,0 +1,13 @@
++#!/usr/bin/env python3
++"""Host tests of the on-screen keyboard's policy and touch key geometry (userland/osk/tests)."""
++import subprocess
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++with tempfile.TemporaryDirectory() as tmp:
++    for source in ('osk_policy', 'touch_keys'):
++        exe = Path(tmp) / source
++        subprocess.run(['c++', '-std=c++17', '-UNDEBUG', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address,undefined',
++                        str(ROOT / 'userland/osk/tests' / f'{source}.cpp'), '-o', str(exe)], check=True)
++        subprocess.run([str(exe)], check=True)
+diff --git a/userland/osk/OskPolicy.h b/userland/osk/OskPolicy.h
+new file mode 100644
+--- /dev/null
++++ b/userland/osk/OskPolicy.h
+@@ -0,0 +1,154 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// From yzddmr6/onepluspad-2pro-macos userland/osk (0.16.0, 99d7077).
++#pragma once
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++static inline bool osk_streq(const char *a, const char *b) {
++    return a && b && strcmp(a, b) == 0;
++}
++
++// USB HID Usage Tables 1.4: Generic Desktop Page (0x01), Keyboard (0x06); Keyboard Page (0x07), "a" (0x04).
++#define OSK_HID_PAGE_GENERIC_DESKTOP 0x01u
++#define OSK_HID_USAGE_GD_MOUSE 0x02u
++#define OSK_HID_USAGE_GD_KEYBOARD 0x06u
++#define OSK_HID_PAGE_KEYBOARD 0x07u
++#define OSK_HID_PAGE_LED 0x08u
++#define OSK_HID_USAGE_A 0x04u
++
++// Whether a report descriptor (HID 1.11, 6.2.2) is that of a keyboard one types on: it has an input for the letter "a". A pen's
++// button is sent as a key of a keyboard that has no other. A mouse whose buttons can send any key (Logitech's M585) has a whole
++// keyboard beside its pointer, but not the lock lights of a real one.
++static inline bool osk_types_letters(const uint8_t *d, size_t length) {
++    uint32_t page = 0, first = 0, usage = 0;
++    bool letter = false, letters = false, lights = false, mouse = false;
++    for (size_t i = 0; i < length;) {
++        const uint8_t item = d[i++];
++        const size_t size = (item & 3u) == 3u ? 4u : item & 3u;
++        if (size > length - i) return false;
++        uint32_t value = 0;
++        for (size_t k = 0; k < size; ++k) value |= (uint32_t)d[i + k] << 8 * k;
++        i += size;
++        switch (item & 0xfcu) {
++            case 0x04: page = value; continue;
++            case 0x08: usage = value; letter |= value == OSK_HID_USAGE_A; continue;
++            case 0x18: first = value; continue;
++            case 0x28: letter |= first <= OSK_HID_USAGE_A && value >= OSK_HID_USAGE_A; continue;
++            case 0x80: letters |= letter && page == OSK_HID_PAGE_KEYBOARD; break;
++            case 0x90: lights |= page == OSK_HID_PAGE_LED; break;
++            case 0xa0: mouse |= page == OSK_HID_PAGE_GENERIC_DESKTOP && usage == OSK_HID_USAGE_GD_MOUSE; break;
++            case 0xb0: case 0xc0: break;
++            default: continue;
++        }
++        letter = false;   // a main item ends the local ones
++        first = usage = 0;
++    }
++    return letters && (lights || !mouse);
++}
++
++// Classify an IOHIDDevice as an external physical keyboard. The keyboard of the tablet's own cover stays published while the
++// cover is off (package/KeyboardCover.cpp) and does not say Built-In, so its class tells it apart; whether the cover is on is its
++// property OSK_COVER_KEY instead. Software keyboards must not hide the on-screen keyboard, and composite non-keyboard HID devices
++// (BLE styluses, mice, gamepads or consumer remotes, whose PrimaryUsage is not Generic Desktop / Keyboard) must not either just
++// because they carry a secondary keyboard collection in DeviceUsagePairs.
++#define OSK_COVER_CLASS "ShengKeyboardCover"
++#define OSK_COVER_KEY "keyboard-cover-attached"
++static inline bool osk_is_external_keyboard(bool builtIn,
++                                            const char *ioClass,
++                                            const char *transport,
++                                            uint32_t primaryUsagePage,
++                                            uint32_t primaryUsage,
++                                            bool typesLetters) {
++    if (builtIn || !typesLetters || osk_streq(ioClass, OSK_COVER_CLASS)) return false;
++    if (primaryUsagePage != OSK_HID_PAGE_GENERIC_DESKTOP || primaryUsage != OSK_HID_USAGE_GD_KEYBOARD) return false;
++    return !osk_streq(transport, "Virtual");
++}
++
++// The touch keyboard's HID device says by this property whether the keyboard can be seen on the lock screen.
++#define OSK_TOUCH_ON_LOCK_KEY "UnixNUOnLockScreen"
++// By the state of this notification the daemon tells it to be there. notify(3) keeps names of that beginning to the user's processes.
++static inline void osk_lock_screen_name(char *out, size_t size, unsigned user) {
++    snprintf(out, size, "user.uid.%u.org.unixnu.osk.lock-screen", user);
++}
++
++// The touch keyboard's application, as far as it has been heard of.
++enum OskTouchKeyboard {
++    OSK_TOUCH_ABSENT,    // the system starts it only when a text first has the focus, so the daemon does
++    OSK_TOUCH_STARTING,
++    OSK_TOUCH_THERE,     // its HID device is
++    OSK_TOUCH_FAILED,    // until its device is there after all
++};
++
++static inline bool osk_starts_touch(enum OskTouchKeyboard *touch, bool wanted) {
++    if (!wanted || *touch != OSK_TOUCH_ABSENT) return false;
++    *touch = OSK_TOUCH_STARTING;
++    return true;
++}
++
++// What failed on the lock screen may work on the desktop. DEVICE: its HID device is there.
++static inline void osk_unlocked(enum OskTouchKeyboard *touch, bool device) {
++    if (*touch == OSK_TOUCH_FAILED) *touch = device ? OSK_TOUCH_THERE : OSK_TOUCH_ABSENT;
++}
++
++typedef struct {
++    bool switchControl;  // it draws a keyboard of its own
++    bool keyboard;       // the cover's or an external one
++    bool coverUnknown;   // the cover's service has not said yet whether it is on
++    bool loginWindow;    // no user is logged in, so only the system's keyboard runs
++    bool locked;
++    enum OskTouchKeyboard touchKeyboard;
++    bool touchOnLock;    // the touch keyboard can be seen on the lock screen
++} OskFacts;
++
++// On the desktop the menu-bar item still raises or hides the touch keyboard while a physical keyboard is present.
++static inline bool osk_wants_touch_app(OskFacts now) {
++    return !now.switchControl && !now.loginWindow && !now.locked;
++}
++
++enum OskState { OSK_LEAVE, OSK_ON, OSK_OFF };
++
++typedef struct {
++    enum OskState touch;   // TouchKeyboard.m as the user's input method
++    bool lockScreen;       // it stands on the lock screen
++    enum OskState system;  // the Accessibility Keyboard
++} OskTarget;
++
++static inline OskTarget osk_target(OskFacts now) {
++    OskTarget target = {OSK_LEAVE, false, OSK_LEAVE};
++    if (now.switchControl || (now.coverUnknown && !now.keyboard)) return target;
++    if (now.keyboard) {
++        target.touch = target.system = OSK_OFF;
++    } else if (now.loginWindow) {
++        target.system = OSK_ON;
++    } else if (now.locked) {
++        // A password can always be typed: the system's stays until ours is there.
++        target.lockScreen = now.touchKeyboard == OSK_TOUCH_THERE && now.touchOnLock;
++        target.touch = now.touchKeyboard == OSK_TOUCH_THERE ? OSK_LEAVE : OSK_ON;
++        target.system = target.lockScreen ? OSK_OFF : OSK_ON;
++    } else {
++        target.touch = OSK_ON;
++        // Not while ours is starting: the system's would stand on the desktop after every login.
++        target.system = now.touchKeyboard == OSK_TOUCH_FAILED ? OSK_ON : OSK_OFF;
++    }
++    return target;
++}
++
++// Whether the system's keyboard has to be switched. ENABLED is the setting, RUNNING its process: the setting outlives a restart, the
++// process does not (as in the source since 1.0.1). Where it is the only way to type it comes back whenever it is closed; otherwise it
++// is closed once and is then the user's to open. LAST is what was wanted before.
++static inline bool osk_switches(enum OskState *last, enum OskState wanted, bool enabled, bool running) {
++    const bool changed = wanted != *last;
++    *last = wanted;
++    return wanted == OSK_ON ? !(enabled && running) : wanted == OSK_OFF && (enabled || running) && changed;
++}
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/userland/osk/TouchKeyboard.m b/userland/osk/TouchKeyboard.m
+new file mode 100644
+--- /dev/null
++++ b/userland/osk/TouchKeyboard.m
+@@ -0,0 +1,660 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// From yzddmr6/onepluspad-2pro-macos userland/osk (0.16.0, 99d7077).
++// The on-screen keyboard after the login. The system runs it as an input method of the palette kind, which works beside the user's own
++// input method and hears whenever the focus enters or leaves a client: it rises where text can go, and types as a HID keyboard.
++// On the lock screen, while unixnu-osk has it there, no input method hears of a focus: a touch or the button in the corner raises it.
++// Whether there is a real keyboard, and the login window, are that one's business too. How large it is: touch_size() in TouchKeys.h.
++#import <AppKit/AppKit.h>
++#import <Carbon/Carbon.h>
++#import <InputMethodKit/InputMethodKit.h>
++#import <IOKit/hid/IOHIDKeys.h>
++#import <IOKit/hidsystem/IOHIDUserDevice.h>
++#import <QuartzCore/QuartzCore.h>
++#include <dlfcn.h>
++#include <mach/mach_time.h>
++#include <notify.h>
++#include "OskPolicy.h"
++#include "TouchKeys.h"
++
++// From one field to the next the focus leaves and enters, up to 0.26 s apart on this tablet: the keyboard waits that long to lower.
++static const NSTimeInterval kNextField = 0.3;
++// The system ignores a caps lock shorter than 75 ms (IOHIDFamily IOHIDKeyboardFilter.mm, kCapsLockDelayMS).
++static const NSTimeInterval kCapsLockHold = 0.1;
++// The lock screen has the password's field 78 to 106 points above the bottom of the screen, the user's name up to 138 and the picture
++// from 146 on (LoginUIKit 26.5): the keyboard stands on the name.
++static const CGFloat kLockBottom = 144, kLockButton = 56, kLockMargin = 24;
++
++@interface NSEvent (UnixNUTouchKeyboard)
++// Tells when a finger comes down in another process.
+++ (id)addBackgroundTouchMonitorWithHandler:(void (^)(void))handler;
++@end
++
++// Of AccessibilityVisuals. The system's own keyboard is on the lock screen by the same means (Assistive Control 27.3).
++@interface NSObject (UnixNUWindowSpace)
+++ (id)sharedSpaceAtVoiceOverLevel;
++- (NSUInteger)level;  // as the window server has it
++- (void)addWindow:(NSWindow *)window;
++- (void)show;
++@end
++
++static NSPanel *newPanel(NSWindowCollectionBehavior where) {
++    NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSZeroRect
++                                                styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
++                                                  backing:NSBackingStoreBuffered defer:NO];
++    panel.level = kCGAssistiveTechHighWindowLevel;
++    panel.collectionBehavior = where | NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;
++    panel.hidesOnDeactivate = NO;
++    panel.animationBehavior = NSWindowAnimationBehaviorNone;
++    panel.opaque = NO;
++    panel.backgroundColor = NSColor.clearColor;
++    panel.contentView.wantsLayer = YES;
++    return panel;
++}
++
++// The lock screen's space is above every space a window is in by itself, whatever the window's level. Nil without a space above it:
++// the system's keyboard is on the lock screen then.
++static NSPanel *newLockPanel(void) {
++    enum { kVoiceOver = 6 };
++    dlopen("/System/Library/PrivateFrameworks/AccessibilitySupport.framework/Frameworks/AccessibilityVisuals.framework/"
++           "AccessibilityVisuals", RTLD_LAZY);
++    Class spaces = NSClassFromString(@"AXVWindowSpace");
++    id above = [spaces respondsToSelector:@selector(sharedSpaceAtVoiceOverLevel)] ? [spaces sharedSpaceAtVoiceOverLevel] : nil;
++    if ([above level] != kVoiceOver) return nil;
++    NSPanel *panel = newPanel(0);
++    [above addWindow:panel];
++    [above show];
++    return panel;
++}
++
++// The lock screen has no menu bar to raise the keyboard from.
++@interface LockButton : NSButton
++@end
++
++@implementation LockButton
++- (BOOL)acceptsFirstMouse:(NSEvent *)event {
++    (void)event;
++    return YES;
++}
++@end
++
++// What each key says on the current keyboard layout, with these modifiers of HIToolbox down.
++static NSArray<NSString *> *legendsWith(UInt32 modifiers) {
++    TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
++    CFDataRef layout = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
++    NSMutableArray *legends = [NSMutableArray new];
++    for (unsigned key = 0; key < kTouchKeyCount; ++key) {
++        UniChar text[4];
++        UniCharCount length = 0;
++        UInt32 dead = 0;
++        if (layout && kTouchKeys[key].mac != kTouchNoCode)
++            UCKeyTranslate((const UCKeyboardLayout *)CFDataGetBytePtr(layout), kTouchKeys[key].mac, kUCKeyActionDown, modifiers >> 8,
++                           LMGetKbdType(), kUCKeyTranslateNoDeadKeysMask, &dead, 4, &length, text);
++        [legends addObject:kTouchKeys[key].name ? @(kTouchKeys[key].name) : [NSString stringWithCharacters:text length:length]];
++    }
++    CFRelease(source);
++    return legends;
++}
++
++@interface KeyView : NSView
++- (void)touches:(NSEvent *)event;
++- (void)forgetFingers;
++@end
++
++@interface KeyTouches : NSGestureRecognizer
++@end
++
++@interface Keyboard : NSObject <CAAnimationDelegate>
++- (void)press:(unsigned)key at:(NSTimeInterval)time;
++- (void)lift:(unsigned)key at:(NSTimeInterval)time;
++- (void)enter:(id)controller client:(id<IMKTextInput>)client;
++- (void)leave:(id)controller;
++- (BOOL)isOn:(unsigned)key;
++- (NSString *)legend:(unsigned)key;
++- (NSString *)shifted:(unsigned)key;
++@end
++
++static Keyboard *keyboard;
++
++@interface TouchKeyboardController : IMKInputController
++@end
++
++@implementation TouchKeyboardController
++- (void)activateServer:(id)sender {
++    [keyboard enter:self client:sender];
++}
++
++- (void)deactivateServer:(id)sender {
++    (void)sender;
++    [keyboard leave:self];
++}
++@end
++
++// AppKit gives a finger to gesture recognizers only, and to a view without one the clicks it makes of it.
++@implementation KeyTouches
++- (void)touchesBeganWithEvent:(NSEvent *)event {
++    [(KeyView *)self.view touches:event];
++    if (self.state == NSGestureRecognizerStatePossible) self.state = NSGestureRecognizerStateBegan;
++}
++
++- (void)touchesEndedWithEvent:(NSEvent *)event {
++    [(KeyView *)self.view touches:event];
++    if (![event touchesMatchingPhase:NSTouchPhaseTouching inView:self.view].count) self.state = NSGestureRecognizerStateEnded;
++}
++
++- (void)touchesCancelledWithEvent:(NSEvent *)event {
++    [self touchesEndedWithEvent:event];
++}
++@end
++
++@implementation KeyView {
++    NSMutableDictionary<id<NSCopying>, NSNumber *> *fingers;  // the key under each
++    NSEvent *seen;
++}
++
++- (instancetype)initWithFrame:(NSRect)frame {
++    self = [super initWithFrame:frame];
++    fingers = [NSMutableDictionary new];
++    self.wantsLayer = YES;
++    KeyTouches *touches = [[KeyTouches alloc] initWithTarget:nil action:nil];
++    touches.allowedTouchTypes = NSTouchTypeMaskDirect;
++    [self addGestureRecognizer:touches];
++    self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++    return self;
++}
++
++- (BOOL)isFlipped {
++    return YES;
++}
++
++- (void)forgetFingers {
++    [fingers removeAllObjects];
++}
++
++- (void)lift:(id<NSCopying>)finger at:(NSTimeInterval)time {
++    NSNumber *key = fingers[finger];
++    if (!key) return;
++    [fingers removeObjectForKey:finger];
++    [keyboard lift:key.unsignedIntValue at:time];
++}
++
++- (void)press:(id<NSCopying>)finger point:(NSPoint)p at:(NSTimeInterval)time {
++    const NSSize size = self.bounds.size;
++    const unsigned key = touch_hit((float)p.x, (float)p.y, (float)size.width, (float)size.height);
++    [self lift:finger at:time];
++    if (key == kTouchKeyCount) return;
++    fingers[finger] = @(key);
++    [keyboard press:key at:time];
++}
++
++// One event can carry a finger that lifts and one that lands, and then comes twice.
++- (void)touches:(NSEvent *)event {
++    if (event == seen) return;
++    seen = event;
++    for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseEnded | NSTouchPhaseCancelled inView:self])
++        [self lift:(id<NSCopying>)t.identity at:event.timestamp];
++    for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseBegan inView:self])
++        [self press:(id<NSCopying>)t.identity point:[t locationInView:self] at:event.timestamp];
++}
++
++- (BOOL)acceptsFirstMouse:(NSEvent *)event {
++    (void)event;
++    return YES;
++}
++
++// A pen comes as a mouse, and a mouse may type as well.
++- (void)mouseDown:(NSEvent *)event {
++    [self press:@"mouse" point:[self convertPoint:event.locationInWindow fromView:nil] at:event.timestamp];
++}
++
++- (void)mouseUp:(NSEvent *)event {
++    [self lift:@"mouse" at:event.timestamp];
++}
++
++// The middle of the text on X, or its left or right end there.
++static void drawText(NSString *text, CGFloat size, NSColor *ink, CGFloat x, CGFloat middle, NSTextAlignment side) {
++    NSDictionary *look = @{NSFontAttributeName: [NSFont systemFontOfSize:size], NSForegroundColorAttributeName: ink};
++    const NSSize extent = [text sizeWithAttributes:look];
++    const CGFloat before = side == NSTextAlignmentLeft ? 0 : side == NSTextAlignmentRight ? extent.width : extent.width / 2;
++    [text drawAtPoint:NSMakePoint(x - before, middle - extent.height / 2) withAttributes:look];
++}
++
++static void drawSymbol(const char *name, CGFloat size, NSColor *ink, CGFloat x, CGFloat middle) {
++    NSImageSymbolConfiguration *look = [[NSImageSymbolConfiguration configurationWithPointSize:size weight:NSFontWeightRegular]
++        configurationByApplyingConfiguration:[NSImageSymbolConfiguration configurationWithHierarchicalColor:ink]];
++    NSImage *image = [[NSImage imageWithSystemSymbolName:@(name) accessibilityDescription:nil] imageWithSymbolConfiguration:look];
++    const NSSize extent = image.size;
++    [image drawInRect:NSMakeRect(x - extent.width / 2, middle - extent.height / 2, extent.width, extent.height)
++             fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
++}
++
++// The legends are where a MacBook has them: a word at the bottom, towards the edge of the keyboard, a symbol above it.
++- (void)drawRect:(NSRect)dirty {
++    const float width = (float)self.bounds.size.width, height = (float)self.bounds.size.height;
++    const CGFloat unit = touch_row_height(height), word = unit * 0.2;
++    [NSColor.unemphasizedSelectedContentBackgroundColor setFill];
++    NSRectFill(dirty);
++    for (unsigned key = 0; key < kTouchKeyCount; ++key) {
++        const TouchKey *const k = &kTouchKeys[key];
++        const TouchRect r = touch_rect(key, width, height);
++        NSRect cap = NSInsetRect(NSMakeRect(r.x, r.y, r.w, r.h), unit * 0.05, unit * 0.05);
++        // The two halves are one key's width apart from the others, and nearly none from each other.
++        if (k->part != kTouchWhole) cap.size.height += unit * 0.04;
++        if (k->part == kTouchLower) cap.origin.y -= unit * 0.04;
++        if (!NSIntersectsRect(cap, dirty)) continue;
++        const BOOL on = [keyboard isOn:key];
++        [on ? NSColor.controlAccentColor : NSColor.controlColor setFill];
++        [[NSBezierPath bezierPathWithRoundedRect:cap xRadius:unit * 0.12 yRadius:unit * 0.12] fill];
++
++        NSColor *ink = on ? NSColor.alternateSelectedControlTextColor : NSColor.controlTextColor;
++        const CGFloat x = NSMidX(cap), middle = NSMidY(cap), low = NSMaxY(cap) - word * 0.9;
++        NSString *legend = [keyboard legend:key], *shifted = [keyboard shifted:key];
++        if (!k->name) {
++            if (shifted.length) {
++                drawText(shifted, unit * 0.27, ink, x, middle - unit * 0.18, NSTextAlignmentCenter);
++                drawText(legend, unit * 0.27, ink, x, middle + unit * 0.18, NSTextAlignmentCenter);
++            } else {
++                drawText(legend, unit * 0.36, ink, x, middle, NSTextAlignmentCenter);
++            }
++        } else if (touch_is_function(key)) {
++            drawSymbol(k->symbol, unit * 0.22, ink, x, middle - unit * 0.08);
++            drawText(legend, unit * 0.14, ink, x, NSMaxY(cap) - unit * 0.12, NSTextAlignmentCenter);
++        } else if (!k->name[0]) {
++            if (k->symbol) drawSymbol(k->symbol, unit * (k->usage == kTouchHide ? 0.26 : 0.17), ink, x, middle);
++        } else if (k->symbol) {
++            drawSymbol(k->symbol, unit * 0.24, ink, x, middle - unit * 0.17);
++            drawText(legend, unit * 0.17, ink, x, low, NSTextAlignmentCenter);
++        } else if (NSMidX(cap) < width / 2) {
++            drawText(legend, word, ink, NSMinX(cap) + unit * 0.13, k->row ? low : middle, NSTextAlignmentLeft);
++        } else {
++            drawText(legend, word, ink, NSMaxX(cap) - unit * 0.13, low, NSTextAlignmentRight);
++        }
++    }
++}
++@end
++
++@implementation Keyboard {
++    IMKServer *server;
++    IOHIDUserDeviceRef device;
++    id elsewhere;
++    TouchState state;
++    NSTimeInterval since[kTouchKeyCount];
++    BOOL capsLock;
++    NSArray<NSString *> *legends, *shifted;  // the second: what a key with two of them has above the other, else empty
++
++    NSStatusItem *item;
++    NSPanel *desktop, *lockScreen, *panel;  // the last is the one of the two that has the keys
++    NSPanel *corner;                        // the lock screen's button
++    KeyView *keys;
++    BOOL shown, atTop;
++
++    __weak id focus;  // the controller of the client that has it
++    BOOL takesText;   // that client does
++    NSRect caret;     // where, empty when the client does not tell
++    BOOL locked, onLock, upOnLock;  // onLock: the lock screen has it, raised or not
++    enum { kNoChoice, kRaise, kLower } choice;  // the user's, until the focus changes
++}
++
++- (instancetype)init {
++    self = [super init];
++    lockScreen = newLockPanel();
++    corner = newLockPanel();
++    [self publish];
++    panel = desktop = newPanel(NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary);
++    keys = [[KeyView alloc] initWithFrame:panel.contentView.bounds];
++    [panel.contentView addSubview:keys];
++
++    NSString *name = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"];
++    item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
++    item.button.image = [NSImage imageWithSystemSymbolName:@"keyboard" accessibilityDescription:name];
++    item.button.toolTip = name;
++    item.button.target = self;
++    item.button.action = @selector(toggle);
++    NSButton *raise = [LockButton buttonWithImage:item.button.image target:self action:@selector(toggle)];
++    raise.bezelStyle = NSBezelStyleCircular;
++    raise.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:kLockButton * 0.4 weight:NSFontWeightRegular];
++    raise.frame = corner.contentView.bounds;
++    raise.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++    [corner.contentView addSubview:raise];
++    // White on a dark disc, to be seen on any wallpaper.
++    corner.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
++    corner.contentView.layer.backgroundColor = [NSColor colorWithWhite:0 alpha:0.5].CGColor;
++    corner.contentView.layer.cornerRadius = kLockButton / 2;
++
++    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(screenChanged)
++                                               name:NSApplicationDidChangeScreenParametersNotification object:nil];
++    NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
++    [workspace addObserver:self selector:@selector(letGo) name:NSWorkspaceWillSleepNotification object:nil];
++    [workspace addObserver:self selector:@selector(letGo) name:NSWorkspaceSessionDidResignActiveNotification object:nil];
++    [self listen:(__bridge NSString *)kTISNotifySelectedKeyboardInputSourceChanged with:@selector(relabel)];
++    [self listen:@"com.apple.screenIsLocked" with:@selector(lock)];
++    [self listen:@"com.apple.screenIsUnlocked" with:@selector(unlock)];
++    [self relabel];
++    elsewhere = [NSEvent addBackgroundTouchMonitorWithHandler:^{ [self touchedElsewhere]; }];
++    server = [[IMKServer alloc] initWithName:@TOUCH_KEYBOARD_ID "_Connection" bundleIdentifier:@TOUCH_KEYBOARD_ID];
++    [self followLockScreen];
++    return self;
++}
++
++// AppKit holds these back from an application that is not active, and this one never is.
++- (void)listen:(NSString *)name with:(SEL)selector {
++    [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:selector name:name object:nil
++                                            suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
++}
++
++#pragma mark Keys
++
++- (void)publish {
++    NSDictionary *properties = @{
++        @kIOHIDReportDescriptorKey: [NSData dataWithBytes:kTouchDescriptor length:sizeof(kTouchDescriptor)],
++        @kIOHIDProductKey: @TOUCH_KEYBOARD_PRODUCT,
++        // Every login session has a keyboard, and all of them see each other's.
++        @kIOHIDSerialNumberKey: @(getuid()).stringValue,
++        @kIOHIDBuiltInKey: @YES,
++        // IOHIDEventDriver::parseKeyboardElement takes the Globe key only from a keyboard with this property.
++        @"AppleVendorSupported": @YES,
++        @OSK_TOUCH_ON_LOCK_KEY: @(lockScreen != nil),
++    };
++    device = IOHIDUserDeviceCreateWithProperties(NULL, (__bridge CFDictionaryRef)properties, IOHIDUserDeviceOptionsCreateOnActivate);
++    if (!device) {
++        NSLog(@"the system refused the HID keyboard");
++        exit(1);
++    }
++    IOHIDUserDeviceRegisterSetReportBlock(device, ^(IOHIDReportType type, uint32_t identifier, const uint8_t *report, CFIndex length) {
++        (void)type, (void)identifier;
++        const BOOL lit = length > 0 && report[0] & 1;
++        dispatch_async(dispatch_get_main_queue(), ^{
++            self->capsLock = lit;
++            [self relabel];
++        });
++        return kIOReturnSuccess;
++    });
++    // Not the main queue: the system waits for the answer to a report, and the main thread may be waiting for an application.
++    IOHIDUserDeviceSetDispatchQueue(device, dispatch_queue_create(TOUCH_KEYBOARD_ID, DISPATCH_QUEUE_SERIAL));
++    IOHIDUserDeviceActivate(device);
++}
++
++- (void)send:(TouchReports)out {
++    for (unsigned i = 0; i < out.count; ++i)
++        IOHIDUserDeviceHandleReportWithTimeStamp(device, mach_absolute_time(), (const uint8_t *)&out.report[i], sizeof(TouchReport));
++}
++
++- (void)press:(unsigned)key at:(NSTimeInterval)time {
++    since[key] = time;
++    if (kTouchKeys[key].usage == kTouchHide) return;
++    const uint8_t before = state.now.modifiers;
++    [self send:touch_down(&state, key)];
++    [self redraw:key from:before];
++}
++
++- (void)lift:(unsigned)key at:(NSTimeInterval)time {
++    const NSTimeInterval held = time - since[key];
++    if (kTouchKeys[key].usage == kTouchHide) {
++        [self choose:NO];
++        return;
++    }
++    // The time after which AppKit's press gesture takes a press for more than a click.
++    const BOOL tapped = held < NSEvent.doubleClickInterval;
++    if (kTouchKeys[key].usage == kTouchCapsLock && held < kCapsLockHold)
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((kCapsLockHold - held) * NSEC_PER_SEC)), dispatch_get_main_queue(),
++                       ^{ [self up:key tapped:tapped]; });
++    else
++        [self up:key tapped:tapped];
++}
++
++- (void)up:(unsigned)key tapped:(BOOL)tapped {
++    const uint8_t before = state.now.modifiers;
++    [self send:touch_up(&state, key, tapped)];
++    [self redraw:key from:before];
++}
++
++- (void)letGo {
++    [keys forgetFingers];
++    [self send:touch_release(&state)];
++    [self relabel];
++}
++
++- (void)redraw:(unsigned)key from:(uint8_t)modifiers {
++    if (modifiers != state.now.modifiers) {
++        [self relabel];
++        return;
++    }
++    const TouchRect r = touch_rect(key, (float)keys.bounds.size.width, (float)keys.bounds.size.height);
++    [keys setNeedsDisplayInRect:NSMakeRect(r.x, r.y, r.w, r.h)];
++}
++
++- (void)engrave {
++    NSMutableArray *plain = [legendsWith(0) mutableCopy], *above = [legendsWith(shiftKey) mutableCopy];
++    for (unsigned key = 0; key < kTouchKeyCount; ++key) {
++        const BOOL letter = [plain[key] rangeOfCharacterFromSet:NSCharacterSet.letterCharacterSet].length > 0;
++        if (kTouchKeys[key].name || !letter) continue;
++        plain[key] = above[key];
++        above[key] = @"";
++    }
++    legends = plain;
++    shifted = above;
++}
++
++- (void)relabel {
++    const uint8_t down = state.now.modifiers;
++    // Bits 1 and 5, 2 and 6: the left and right shift and option.
++    // With option, what a key gives. Without it, what a MacBook has on its keys: capitals, and digits and marks below what shift gives.
++    const UInt32 option = down & 0x44 ? optionKey : 0;
++    if (option) {
++        legends = legendsWith((down & 0x22 ? shiftKey : 0) | option | (capsLock ? alphaLock : 0));
++        shifted = nil;
++    } else {
++        [self engrave];
++    }
++    keys.needsDisplay = YES;
++}
++
++- (BOOL)isOn:(unsigned)key {
++    return state.fingers[key] || state.now.modifiers & touch_modifier(key) || (capsLock && kTouchKeys[key].usage == kTouchCapsLock);
++}
++
++- (NSString *)legend:(unsigned)key {
++    return legends[key];
++}
++
++- (NSString *)shifted:(unsigned)key {
++    return shifted[key];
++}
++
++#pragma mark Coming and going
++
++// AppKit looks for a new text field after an event of the application's queue, and what a finger does never passes through that:
++// a web page, one view with many fields, would keep the focus change to itself until the next key. An event without a meaning, the
++// one a script launches a running application with, makes AppKit look. A tap ends before the press gesture takes it for more than
++// a click, most of them long before that.
++- (void)touchedElsewhere {
++    if (onLock) return [self choose:YES];
++    for (NSNumber *after in @[@0.25, @(NSEvent.doubleClickInterval + 0.1)])
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(after.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
++            const pid_t front = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
++            NSAppleEventDescriptor *nothing = [NSAppleEventDescriptor
++                appleEventWithEventClass:kASAppleScriptSuite eventID:kASLaunchEvent
++                        targetDescriptor:[NSAppleEventDescriptor descriptorWithProcessIdentifier:front]
++                                returnID:kAutoGenerateReturnID transactionID:kAnyTransactionID];
++            [nothing sendEventWithOptions:NSAppleEventSendNoReply | NSAppleEventSendNeverInteract timeout:0 error:nil];
++        });
++}
++
++- (void)enter:(id)controller client:(id<IMKTextInput>)client {
++    focus = controller;
++    // The client is still busy with the focus change it reports.
++    dispatch_async(dispatch_get_main_queue(), ^{
++        if (self->focus != controller) return;
++        // Without a field in the focus the length is INT_MAX. The Finder's icons take text too, to select a file by its name.
++        self->takesText = client.length != INT_MAX &&
++                          ![client.validAttributesForMarkedText containsObject:@"__NSUsesFloatingInputWindow"];
++        self->caret = NSZeroRect;
++        [client attributesForCharacterIndex:0 lineHeightRectangle:&self->caret];
++        self->choice = kNoChoice;
++        [self settleAfter:0];
++    });
++}
++
++- (void)leave:(id)controller {
++    // The next client may enter before this one leaves.
++    if (focus != controller) return;
++    focus = nil;
++    takesText = NO;
++    caret = NSZeroRect;
++    [self settleAfter:kNextField];
++}
++
++- (void)toggle {
++    [self choose:!shown];
++}
++
++- (void)choose:(BOOL)up {
++    if (onLock) upOnLock = up;
++    else choice = up ? kRaise : kLower;
++    [self settleAfter:0];
++}
++
++- (void)lock {
++    locked = YES;
++    [self letGo];
++    [self settleAfter:0];
++}
++
++- (void)unlock {
++    locked = NO;
++    [self settleAfter:0];
++}
++
++// unixnu-osk's word, also the one it gave before this application started.
++- (void)followLockScreen {
++    char name[80];
++    osk_lock_screen_name(name, sizeof(name), getuid());
++    int token = NOTIFY_TOKEN_INVALID;
++    void (^follow)(int) = ^(int from) {
++        uint64_t word = 0;
++        notify_get_state(from, &word);
++        const BOOL on = word && self->lockScreen;
++        if (on == self->onLock) return;
++        self->onLock = on;
++        self->upOnLock = NO;
++        [self letGo];
++        [self settleAfter:0];
++    };
++    if (!notify_register_dispatch(name, &token, dispatch_get_main_queue(), follow)) follow(token);
++}
++
++- (void)screenChanged {
++    [self letGo];
++    [self settleAfter:0];
++}
++
++- (void)moveTo:(NSPanel *)next {
++    if (panel == next) return;
++    [panel orderOut:nil];
++    [keys.layer removeAnimationForKey:@"slide"];
++    shown = NO;
++    panel = next;
++    keys.frame = panel.contentView.bounds;
++    [panel.contentView addSubview:keys];
++}
++
++- (void)settleAfter:(NSTimeInterval)delay {
++    [self moveTo:onLock ? lockScreen : desktop];
++    NSScreen *screen = nil;
++    for (NSScreen *s in NSScreen.screens)
++        if (CGDisplayIsBuiltin([s.deviceDescription[@"NSScreenNumber"] unsignedIntValue])) screen = s;
++    const BOOL raise = screen && (onLock ? upOnLock : !locked && (choice == kNoChoice ? takesText : choice == kRaise));
++    if (raise) {
++        // System Settings, Keyboard, Keyboard Shortcuts, Function Keys.
++        state.plainFunction = [NSUserDefaults.standardUserDefaults boolForKey:@"com.apple.keyboard.fnState"];
++        NSRect place = screen.frame;
++        // 0 without the setting: defaults write org.unixnu.inputmethod.touchkeyboard WidthPercent 60
++        const TouchSize size = touch_size((float)place.size.width, (float)place.size.height,
++                                          [NSUserDefaults.standardUserDefaults integerForKey:@"WidthPercent"]);
++        place = NSMakeRect(NSMidX(place) - size.width / 2, NSMinY(place), size.width, size.height);
++        // As round as the keys, around their gap.
++        keys.layer.cornerRadius = touch_row_height(size.height) * 0.17;
++        keys.layer.masksToBounds = YES;
++        // A caret may have no width, and then intersects nothing.
++        atTop = !onLock && !NSEqualRects(caret, NSZeroRect) && NSIntersectsRect(NSInsetRect(caret, -1, -1), place);
++        if (onLock) place.origin.y += kLockBottom;
++        else if (atTop) place.origin.y = NSMaxY(screen.visibleFrame) - place.size.height;
++        [panel setFrame:place display:YES];
++    }
++    if (screen && onLock && !raise) {
++        const NSRect at = NSMakeRect(NSMaxX(screen.frame) - kLockMargin - kLockButton, NSMinY(screen.frame) + kLockMargin, kLockButton,
++                                     kLockButton);
++        [corner setFrame:at display:YES];
++        [corner orderFrontRegardless];
++    } else {
++        [corner orderOut:nil];
++    }
++    if (raise == shown) return;
++    shown = raise;
++
++    CALayer *layer = keys.layer;
++    const CGFloat below = layer.superlayer.contentsAreFlipped ? panel.frame.size.height : -panel.frame.size.height;
++    // From the middle of the lock screen there is no edge to slide to: it fades.
++    const CGFloat away = onLock ? 0 : atTop ? -below : below, there = onLock ? 1 : 0;
++    CABasicAnimation *slide = [CABasicAnimation animationWithKeyPath:onLock ? @"opacity" : @"transform.translation.y"];
++    slide.fromValue = [layer animationForKey:@"slide"] ? [layer.presentationLayer valueForKeyPath:slide.keyPath] : @(shown ? away : there);
++    slide.toValue = @(shown ? there : away);
++    slide.duration = NSAnimationContext.currentContext.duration;
++    slide.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
++    slide.beginTime = [layer convertTime:CACurrentMediaTime() fromLayer:nil] + delay;
++    slide.fillMode = kCAFillModeBoth;
++    slide.removedOnCompletion = shown;
++    slide.delegate = self;
++    [layer addAnimation:slide forKey:@"slide"];
++    // Before the slide is there, the window would show the keyboard already up.
++    if (shown) [panel orderFrontRegardless];
++}
++
++- (void)animationDidStop:(CAAnimation *)slide finished:(BOOL)finished {
++    (void)finished;
++    // Only the slide down stays when it is over.
++    if (slide.removedOnCompletion || shown) return;
++    [panel orderOut:nil];
++    [keys.layer removeAnimationForKey:@"slide"];
++    [self letGo];
++}
++@end
++
++// Where the running keyboard has its keys, in points from the top left corner of the main display, for a test to touch them.
++static int printLayout(void) {
++    CGDirectDisplayID displays[8];
++    uint32_t count = 0;
++    CGGetActiveDisplayList(8, displays, &count);
++    for (uint32_t i = 0; i < count; ++i) {
++        const CGRect r = CGDisplayBounds(displays[i]);
++        if (!CGDisplayIsBuiltin(displays[i])) continue;
++        printf("display %g %g %g %g rotation %g\n", r.origin.x, r.origin.y, r.size.width, r.size.height,
++               CGDisplayRotation(displays[i]));
++    }
++    NSArray *plain = legendsWith(0), *shifted = legendsWith(shiftKey);
++    for (NSDictionary *window in CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID))) {
++        const pid_t owner = [window[(__bridge id)kCGWindowOwnerPID] intValue];
++        if ([window[(__bridge id)kCGWindowLayer] intValue] != kCGAssistiveTechHighWindowLevel ||
++            ![[NSRunningApplication runningApplicationWithProcessIdentifier:owner].bundleIdentifier isEqual:@TOUCH_KEYBOARD_ID])
++            continue;
++        CGRect at = CGRectZero;
++        CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)window[(__bridge id)kCGWindowBounds], &at);
++        printf("keyboard %g %g %g %g\n", at.origin.x, at.origin.y, at.size.width, at.size.height);
++        for (unsigned key = 0; key < kTouchKeyCount; ++key) {
++            const TouchRect r = touch_rect(key, (float)at.size.width, (float)at.size.height);
++            printf("key %#x %.1f %.1f %s %s\n", kTouchKeys[key].usage, at.origin.x + r.x + r.w / 2, at.origin.y + r.y + r.h / 2,
++                   [plain[key] UTF8String], [shifted[key] UTF8String]);
++        }
++        return 0;
++    }
++    puts("keyboard hidden");
++    return 1;
++}
++
++int main(int argc, char **argv) {
++    @autoreleasepool {
++        if (argc == 2 && !strcmp(argv[1], "--layout")) return printLayout();
++        [NSApplication sharedApplication];
++        keyboard = [Keyboard new];
++        [NSApp run];
++    }
++}
+diff --git a/userland/osk/TouchKeys.h b/userland/osk/TouchKeys.h
+new file mode 100644
+--- /dev/null
++++ b/userland/osk/TouchKeys.h
+@@ -0,0 +1,298 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// From yzddmr6/onepluspad-2pro-macos userland/osk (0.16.0, 99d7077).
++// The touch keyboard's keys, where they are and what they send: plain C, so the host tests cover it.
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// Usages of the Keyboard/Keypad page (USB HID Usage Tables 1.4, 10) where the code asks for one by name; the last two are not
++// on that page.
++enum {
++    kTouchReturn = 0x28,
++    kTouchDelete = 0x2a,
++    kTouchSpace = 0x2c,
++    kTouchCapsLock = 0x39,
++    kTouchF1 = 0x3a,
++    kTouchF12 = 0x45,
++    kTouchHome = 0x4a,
++    kTouchPageUp = 0x4b,
++    kTouchForwardDelete = 0x4c,
++    kTouchEnd = 0x4d,
++    kTouchPageDown = 0x4e,
++    kTouchRight = 0x4f,
++    kTouchLeft = 0x50,
++    kTouchDown = 0x51,
++    kTouchUp = 0x52,
++    kTouchEnter = 0x58,
++    kTouchModifiers = 0xe0,
++    kTouchGlobe = 0xf0,
++    kTouchHide = 0xf1,
++};
++
++typedef struct {
++    uint8_t usage;
++    uint8_t mac;       // kVK_ code (HIToolbox Events.h) of a key whose legend the keyboard layout decides, or kTouchNoCode
++    uint8_t row;
++    uint8_t quarters;  // width in quarters of a letter key
++    uint8_t part;      // of its row's height
++    const char *name;  // legend of the others
++    const char *symbol;  // name of a system symbol on it
++} TouchKey;
++enum { kTouchNoCode = 0xff, kTouchRows = 6, kTouchRowQuarters = 58 };
++enum { kTouchWhole, kTouchUpper, kTouchLower };  // the lower half is under the key before it
++
++#define LAYOUT(usage, mac, row) {usage, mac, row, 4, kTouchWhole, NULL, NULL}
++#define WORD(usage, row, quarters, name) {usage, kTouchNoCode, row, quarters, kTouchWhole, name, NULL}
++#define SIGN(usage, row, quarters, name, symbol) {usage, kTouchNoCode, row, quarters, kTouchWhole, name, symbol}
++// sheng (from liuqin): the keys of a MacBook (ANSI), where a row is 14.5 letter keys wide; the source's have no function row. The
++// function keys have what a MacBook Air's do, and the place of Touch ID lowers the keyboard. The left and right arrows are as high as
++// their row, for fingers.
++static const TouchKey kTouchKeys[] = {
++    WORD(0x29, 0, 6, "esc"), SIGN(kTouchF1, 0, 4, "F1", "sun.min"), SIGN(0x3b, 0, 4, "F2", "sun.max"),
++    SIGN(0x3c, 0, 4, "F3", "rectangle.3.group"), SIGN(0x3d, 0, 4, "F4", "magnifyingglass"), SIGN(0x3e, 0, 4, "F5", "mic"),
++    SIGN(0x3f, 0, 4, "F6", "moon"), SIGN(0x40, 0, 4, "F7", "backward"), SIGN(0x41, 0, 4, "F8", "playpause"),
++    SIGN(0x42, 0, 4, "F9", "forward"), SIGN(0x43, 0, 4, "F10", "speaker"), SIGN(0x44, 0, 4, "F11", "speaker.wave.1"),
++    SIGN(kTouchF12, 0, 4, "F12", "speaker.wave.3"), SIGN(kTouchHide, 0, 4, "", "keyboard.chevron.compact.down"),
++    LAYOUT(0x35, 0x32, 1), LAYOUT(0x1e, 0x12, 1), LAYOUT(0x1f, 0x13, 1), LAYOUT(0x20, 0x14, 1), LAYOUT(0x21, 0x15, 1),
++    LAYOUT(0x22, 0x17, 1), LAYOUT(0x23, 0x16, 1), LAYOUT(0x24, 0x1a, 1), LAYOUT(0x25, 0x1c, 1), LAYOUT(0x26, 0x19, 1),
++    LAYOUT(0x27, 0x1d, 1), LAYOUT(0x2d, 0x1b, 1), LAYOUT(0x2e, 0x18, 1), WORD(kTouchDelete, 1, 6, "delete"),
++    WORD(0x2b, 2, 6, "tab"), LAYOUT(0x14, 0x0c, 2), LAYOUT(0x1a, 0x0d, 2), LAYOUT(0x08, 0x0e, 2), LAYOUT(0x15, 0x0f, 2),
++    LAYOUT(0x17, 0x11, 2), LAYOUT(0x1c, 0x10, 2), LAYOUT(0x18, 0x20, 2), LAYOUT(0x0c, 0x22, 2), LAYOUT(0x12, 0x1f, 2),
++    LAYOUT(0x13, 0x23, 2), LAYOUT(0x2f, 0x21, 2), LAYOUT(0x30, 0x1e, 2), LAYOUT(0x31, 0x2a, 2),
++    WORD(kTouchCapsLock, 3, 7, "caps lock"), LAYOUT(0x04, 0x00, 3), LAYOUT(0x16, 0x01, 3), LAYOUT(0x07, 0x02, 3), LAYOUT(0x09, 0x03, 3),
++    LAYOUT(0x0a, 0x05, 3), LAYOUT(0x0b, 0x04, 3), LAYOUT(0x0d, 0x26, 3), LAYOUT(0x0e, 0x28, 3), LAYOUT(0x0f, 0x25, 3),
++    LAYOUT(0x33, 0x29, 3), LAYOUT(0x34, 0x27, 3), WORD(kTouchReturn, 3, 7, "return"),
++    WORD(0xe1, 4, 9, "shift"), LAYOUT(0x1d, 0x06, 4), LAYOUT(0x1b, 0x07, 4), LAYOUT(0x06, 0x08, 4), LAYOUT(0x19, 0x09, 4),
++    LAYOUT(0x05, 0x0b, 4), LAYOUT(0x11, 0x2d, 4), LAYOUT(0x10, 0x2e, 4), LAYOUT(0x36, 0x2b, 4), LAYOUT(0x37, 0x2f, 4),
++    LAYOUT(0x38, 0x2c, 4), WORD(0xe5, 4, 9, "shift"),
++    SIGN(kTouchGlobe, 5, 4, "fn", "globe"), SIGN(0xe0, 5, 4, "control", "control"), SIGN(0xe2, 5, 4, "option", "option"),
++    SIGN(0xe3, 5, 5, "command", "command"), WORD(kTouchSpace, 5, 20, ""), SIGN(0xe7, 5, 5, "command", "command"),
++    SIGN(0xe6, 5, 4, "option", "option"), SIGN(kTouchLeft, 5, 4, "", "arrowtriangle.left.fill"),
++    {kTouchUp, kTouchNoCode, 5, 4, kTouchUpper, "", "arrowtriangle.up.fill"},
++    {kTouchDown, kTouchNoCode, 5, 4, kTouchLower, "", "arrowtriangle.down.fill"},
++    SIGN(kTouchRight, 5, 4, "", "arrowtriangle.right.fill"),
++};
++#undef LAYOUT
++#undef WORD
++#undef SIGN
++enum { kTouchKeyCount = sizeof(kTouchKeys) / sizeof(kTouchKeys[0]) };
++
++static inline bool touch_is_function(unsigned key) {
++    return kTouchKeys[key].usage >= kTouchF1 && kTouchKeys[key].usage <= kTouchF12;
++}
++
++// The function row is two thirds as high as the others.
++enum { kTouchRowThirds = 3, kTouchThirds = kTouchRowThirds * kTouchRows - 1 };
++static inline unsigned touch_row_top(unsigned row) {
++    return row ? kTouchRowThirds * row - 1 : 0;
++}
++static inline float touch_row_height(float height) {
++    return height * kTouchRowThirds / kTouchThirds;
++}
++
++// The source's keyboard is as wide as the screen and takes two fifths of its height. On this 11 inch panel (0.165 mm a point) 64 % of the
++// long side make letter keys of 10.5 x 9.4 mm; a screen that is narrower than that, standing, has the keyboard over its whole width.
++// PERCENT is of the long side.
++enum { kTouchPercent = 64, kTouchPercentLeast = 45 };
++typedef struct {
++    float width, height;
++} TouchSize;
++
++static inline TouchSize touch_size(float screenWidth, float screenHeight, long percent) {
++    if (percent < kTouchPercentLeast || percent > 100) percent = kTouchPercent;
++    const float wanted = (screenWidth > screenHeight ? screenWidth : screenHeight) * percent / 100;
++    // In whole points, a row's thirds too: the rows' edges are sharp.
++    const int width = (int)(wanted < screenWidth ? wanted : screenWidth);
++    const int third = (int)(width * 4 * 0.9f / kTouchRowQuarters / kTouchRowThirds + 0.5f);
++    const int most = (int)(screenHeight * 0.4f / kTouchThirds);
++    const TouchSize size = {(float)width, (float)(kTouchThirds * (third < most ? third : most))};
++    return size;
++}
++
++typedef struct {
++    float x, y, w, h;
++} TouchRect;
++
++// From the top left corner of a keyboard of that size. The keys cover it without a gap: a touch between two legends still counts.
++static inline TouchRect touch_rect(unsigned key, float width, float height) {
++    const TouchKey *const k = &kTouchKeys[key];
++    unsigned before = 0;
++    for (unsigned i = k->part == kTouchLower ? key - 1 : key; i-- > 0 && kTouchKeys[i].row == k->row;)
++        if (kTouchKeys[i].part != kTouchLower) before += kTouchKeys[i].quarters;
++    const float x = width * before / kTouchRowQuarters, end = width * (before + k->quarters) / kTouchRowQuarters;
++    const float top = height * touch_row_top(k->row) / kTouchThirds, under = height * touch_row_top(k->row + 1u) / kTouchThirds;
++    const float middle = (top + under) / 2, y = k->part == kTouchLower ? middle : top, bottom = k->part == kTouchUpper ? middle : under;
++    const TouchRect r = {x, y, end - x, bottom - y};
++    return r;
++}
++
++// The key at a point, kTouchKeyCount outside the keyboard.
++static inline unsigned touch_hit(float x, float y, float width, float height) {
++    for (unsigned key = 0; key < kTouchKeyCount; ++key) {
++        const TouchRect r = touch_rect(key, width, height);
++        if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) return key;
++    }
++    return kTouchKeyCount;
++}
++
++// What the function keys do on a MacBook Air (FnFunctionUsageMap of its keyboard), F1 first: the display darker and brighter, Mission
++// Control, Spotlight, dictation, do not disturb, back, play, forward, mute, softer, louder. The brightness and Mission Control have the
++// usages here that need no driver of Apple's own keyboards. All but do not disturb are of the Consumer page.
++#define TOUCH_CONSUMER(usage) 0x0a, (usage) & 0xff, (usage) >> 8
++enum { kTouchMedia = 0x80, kTouchMediaCount = kTouchF12 - kTouchF1 + 1 };  // kTouchMedia + n: bit n of TouchReport's media
++
++// The input report of kTouchDescriptor. A bit for each key: any number can be down, and none waits for another to lift.
++typedef struct {
++    uint8_t modifiers;  // from usage 0xe0
++    uint8_t fn;         // bit 0
++    uint8_t keys[12];   // from usage 0
++    uint8_t media[2];
++} TouchReport;
++
++static const uint8_t kTouchDescriptor[] = {
++    0x05, 0x01,                    // Usage Page (Generic Desktop)
++    0x09, 0x06,                    // Usage (Keyboard)
++    0xa1, 0x01,                    // Collection (Application)
++    0x15, 0x00, 0x25, 0x01,        //   Logical Minimum (0), Maximum (1)
++    0x75, 0x01,                    //   Report Size (1)
++    0x05, 0x07,                    //   Usage Page (Keyboard/Keypad)
++    0x19, 0xe0, 0x29, 0xe7,        //   Usage Minimum (Left Control), Maximum (Right GUI)
++    0x95, 0x08, 0x81, 0x02,        //   Report Count (8), Input (Data, Variable, Absolute)
++    0x06, 0xff, 0x00, 0x09, 0x03,  //   Usage Page (Apple Vendor Top Case), Usage (Keyboard Fn): the Globe key
++    0x95, 0x01, 0x81, 0x02,        //   Report Count (1), Input (Data, Variable, Absolute)
++    0x95, 0x07, 0x81, 0x01,        //   Report Count (7), Input (Constant)
++    0x05, 0x07,                    //   Usage Page (Keyboard/Keypad)
++    0x19, 0x00, 0x29, 0x5f,        //   Usage Minimum (0), Maximum (0x5f)
++    0x95, 0x60, 0x81, 0x02,        //   Report Count (96), Input (Data, Variable, Absolute)
++    0x05, 0x0c,                    //   Usage Page (Consumer)
++    TOUCH_CONSUMER(0x70), TOUCH_CONSUMER(0x6f), TOUCH_CONSUMER(0x29f), TOUCH_CONSUMER(0x221), TOUCH_CONSUMER(0xcf),
++    0x95, 0x05, 0x81, 0x02,        //   Report Count (5), Input (Data, Variable, Absolute)
++    0x05, 0x01, 0x09, 0x9b,        //   Usage Page (Generic Desktop), Usage (System Do Not Disturb)
++    0x95, 0x01, 0x81, 0x02,        //   Report Count (1), Input (Data, Variable, Absolute)
++    0x05, 0x0c,                    //   Usage Page (Consumer)
++    TOUCH_CONSUMER(0xb4), TOUCH_CONSUMER(0xcd), TOUCH_CONSUMER(0xb3), TOUCH_CONSUMER(0xe2), TOUCH_CONSUMER(0xea), TOUCH_CONSUMER(0xe9),
++    0x95, 0x06, 0x81, 0x02,        //   Report Count (6), Input (Data, Variable, Absolute)
++    0x95, 0x04, 0x81, 0x01,        //   Report Count (4), Input (Constant)
++    0x05, 0x08, 0x09, 0x02,        //   Usage Page (LEDs), Usage (Caps Lock)
++    0x95, 0x01, 0x91, 0x02,        //   Report Count (1), Output (Data, Variable, Absolute)
++    0x95, 0x07, 0x91, 0x01,        //   Report Count (7), Output (Constant)
++    0xc0,                          // End Collection
++};
++#undef TOUCH_CONSUMER
++
++// What the fingers hold. A modifier tapped stays down for the next key: until that key lifts or another one goes down.
++typedef struct {
++    TouchReport now;
++    uint8_t fingers[kTouchKeyCount];
++    uint8_t sends[kTouchKeyCount];  // what a key that is down went down as
++    bool plainFunction;             // the user's setting: F1 without fn, and the other thing with it
++    uint8_t latched;  // modifiers tapped, kept down for the next key
++    uint8_t spent;    // modifiers that do not latch when they lift: a key went down with them, or this tap ended a latch
++    uint8_t taken;    // 1 + the key the latched modifiers went down with
++} TouchState;
++
++// The reports of one touch, in order: a modifier and a key never change in the same one.
++typedef struct {
++    TouchReport report[3];
++    unsigned count;
++} TouchReports;
++
++static inline uint8_t touch_modifier(unsigned key) {
++    const uint8_t usage = kTouchKeys[key].usage;
++    return usage >= kTouchModifiers && usage < kTouchModifiers + 8 ? (uint8_t)(1u << (usage - kTouchModifiers)) : 0;
++}
++
++static inline void touch_set(TouchState *s, uint8_t *byte, uint8_t bits, bool on, TouchReports *out) {
++    const uint8_t value = on ? *byte | bits : *byte & ~bits;
++    if (value == *byte) return;
++    *byte = value;
++    out->report[out->count++] = s->now;
++}
++
++// What a key is with the fn key as it is now; the system does this by itself for Apple's own keyboards only.
++static inline uint8_t touch_meaning(const TouchState *s, unsigned key) {
++    const uint8_t usage = kTouchKeys[key].usage;
++    const bool fn = s->now.fn & 1;
++    if (touch_is_function(key)) return fn == s->plainFunction ? (uint8_t)(kTouchMedia + usage - kTouchF1) : usage;
++    if (!fn) return usage;
++    switch (usage) {
++    case kTouchLeft: return kTouchHome;
++    case kTouchRight: return kTouchEnd;
++    case kTouchUp: return kTouchPageUp;
++    case kTouchDown: return kTouchPageDown;
++    case kTouchDelete: return kTouchForwardDelete;
++    case kTouchReturn: return kTouchEnter;
++    default: return usage;
++    }
++}
++
++static inline void touch_set_key(TouchState *s, unsigned key, bool on, TouchReports *out) {
++    if (on) s->sends[key] = touch_meaning(s, key);
++    const uint8_t usage = s->sends[key], bit = (uint8_t)(1u << usage % 8);
++    if (usage == kTouchGlobe) touch_set(s, &s->now.fn, 1, on, out);
++    else if (usage >= kTouchMedia) touch_set(s, &s->now.media[(usage - kTouchMedia) / 8], bit, on, out);
++    else touch_set(s, &s->now.keys[usage / 8], bit, on, out);
++}
++
++static inline void touch_unlatch(TouchState *s, TouchReports *out) {
++    const uint8_t latched = s->latched;
++    s->latched = s->taken = 0;
++    touch_set(s, &s->now.modifiers, latched, false, out);
++}
++
++static inline TouchReports touch_down(TouchState *s, unsigned key) {
++    TouchReports out = {{{0, 0, {0}, {0}}}, 0};
++    const uint8_t modifier = touch_modifier(key), usage = kTouchKeys[key].usage;
++    const bool again = s->fingers[key]++ > 0;
++    if (s->taken) touch_unlatch(s, &out);
++    if (modifier) {
++        if (again) return out;
++        if (s->latched & modifier) s->spent |= modifier;
++        else s->spent &= ~modifier;
++        s->latched &= ~modifier;
++        touch_set(s, &s->now.modifiers, modifier, true, &out);
++        return out;
++    }
++    // A second finger on the key types it again.
++    if (again) touch_set_key(s, key, false, &out);
++    s->spent |= s->now.modifiers;
++    if (s->latched && usage != kTouchGlobe && usage != kTouchCapsLock) s->taken = (uint8_t)(key + 1);
++    touch_set_key(s, key, true, &out);
++    return out;
++}
++
++// TAPPED: the finger was on the key for a tap, not to hold it.
++static inline TouchReports touch_up(TouchState *s, unsigned key, bool tapped) {
++    TouchReports out = {{{0, 0, {0}, {0}}}, 0};
++    const uint8_t modifier = touch_modifier(key);
++    if (!s->fingers[key] || --s->fingers[key]) return out;
++    if (!modifier) {
++        touch_set_key(s, key, false, &out);
++        if (s->taken == key + 1) touch_unlatch(s, &out);
++    } else if (tapped && !(s->spent & modifier)) {
++        s->latched |= modifier;
++    } else {
++        touch_set(s, &s->now.modifiers, modifier, false, &out);
++    }
++    return out;
++}
++
++// Every key up, whatever still touches them.
++static inline TouchReports touch_release(TouchState *s) {
++    TouchReports out = {{{0, 0, {0}, {0}}}, 0};
++    const TouchReport none = {0, 0, {0}, {0}};
++    const bool plainFunction = s->plainFunction;
++    out.count = memcmp(&s->now, &none, sizeof(none)) != 0;
++    memset(s, 0, sizeof(*s));
++    s->plainFunction = plainFunction;
++    return out;
++}
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/userland/osk/unixnu-osk.m b/userland/osk/unixnu-osk.m
+new file mode 100644
+--- /dev/null
++++ b/userland/osk/unixnu-osk.m
+@@ -0,0 +1,693 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// From yzddmr6/onepluspad-2pro-macos userland/osk (0.16.0, 99d7077).
++// unixnu-osk decides which on-screen keyboard there is, by the rules of OskPolicy.h: none beside the magnetic cover or an external
++// keyboard, else the touch keyboard, and the system's Accessibility Keyboard at the login window and when the touch keyboard
++// does not start, dies or cannot be seen on the lock screen. The system starts an input method when a text first has the focus, so
++// the daemon starts it.
++//
++// Runs in both LoginWindow and Aqua sessions via org.unixnu.osk.plist. Event-driven, with zero polling:
++//   - ShengKeyboardCover's "keyboard-cover-attached" property (package/KeyboardProbe.cpp) (kIOMessageServicePropertyChange)
++//   - IOHIDDevice arrival/termination: external keyboards (PrimaryUsage 0x01/0x06) and the touch keyboard's
++//   - Universal Access's Assistive Control settings change, also posted when the user closes the keyboard
++//   - The screen locking and unlocking
++//
++// Diagnostics:
++//   unixnu-osk --probe | --once | --stderr
++#import <AppKit/AppKit.h>
++#import <Carbon/Carbon.h>
++#import <CoreGraphics/CoreGraphics.h>
++#import <Foundation/Foundation.h>
++#include <IOKit/IOKitLib.h>
++#include <IOKit/IOMessage.h>
++#include <IOKit/hid/IOHIDKeys.h>
++#include <IOKit/hid/IOHIDUsageTables.h>
++#include <dispatch/dispatch.h>
++#include <dlfcn.h>
++#include <notify.h>
++#include <os/log.h>
++#include <stdarg.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include "OskPolicy.h"
++
++_Static_assert(OSK_HID_PAGE_GENERIC_DESKTOP == kHIDPage_GenericDesktop &&
++                   OSK_HID_USAGE_GD_KEYBOARD == kHIDUsage_GD_Keyboard,
++               "OskPolicy.h HID keyboard usage constants must match IOHIDUsageTables.h");
++
++#define APP_ID "org.unixnu.osk"
++#define COVER_CLASS OSK_COVER_CLASS
++#define COVER_ATTACH_KEY OSK_COVER_KEY
++// Posted to the distributed center by UAVirtualKeyboardSetEnabled (UniversalAccessCore) after it writes the setting,
++// with the poster's pid in userInfo (libUAPreferences UAPreferencesSendNotification).
++#define UA_DOMAIN CFSTR("com.apple.universalaccess")
++#define UA_CHANGED CFSTR("UniversalAccessDomainAssistiveControlSettingsDidChangeNotification")
++
++// Exported by HIToolbox. TISEnableInputSource asks the user for an input method that is not the system's; option 2 enables it
++// directly (macOS 27.3, TSMEnableInputSourceWithOptions).
++extern OSStatus TISEnableInputSourceWithOptions(TISInputSourceRef source, uint32_t options);
++
++typedef Boolean (*UABoolGetFn)(void);
++typedef void (*UAVirtualKeyboardSetFn)(Boolean enabled,
++                                       Boolean dwell,
++                                       Boolean startStopAssistiveControl,
++                                       Boolean startStopDwell);
++
++typedef struct {
++    bool ready;
++    const char *library;
++    UABoolGetFn isEnabled;
++    UABoolGetFn isRunning;
++    UAVirtualKeyboardSetFn setEnabled;
++    UABoolGetFn switchControlEnabled;
++    char error[160];
++} UaBackend;
++
++typedef struct {
++    uint64_t regId;
++    uint32_t vendorId;
++    uint32_t productId;
++    uint32_t primaryUsagePage;
++    uint32_t primaryUsage;
++    char ioClass[128];
++    char transport[64];
++    char product[128];
++    char serial[16];
++    bool onLock;
++} ExternalKeyboard;
++
++static os_log_t gLog;
++static bool gStderr = false;
++static bool gRunning = false;
++static UaBackend gUa;
++static enum OskState gSystemWanted = OSK_LEAVE;
++
++static IONotificationPortRef gPort = NULL;
++static io_iterator_t gCoverMatchIter = 0;
++static io_service_t gCoverService = 0;
++static io_object_t gCoverInterest = 0;
++static bool gCoverAttached = false, gCoverKnown = false;
++
++static io_iterator_t gHidMatchIter = 0;
++static io_iterator_t gHidTermIter = 0;
++enum { kMaxExternalKeyboards = 32 };
++static ExternalKeyboard gExternals[kMaxExternalKeyboards];
++static unsigned gExternalCount = 0;
++static enum OskTouchKeyboard gTouchKeyboard = OSK_TOUCH_ABSENT;
++static uint64_t gTouchDevice = 0;  // registry ID of its HID device
++static bool gTouchOnLock = false;  // that device's OSK_TOUCH_ON_LOCK_KEY
++static bool gLocked = false;
++
++static void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++static void note(const char *fmt, ...) {
++    char line[512];
++    va_list ap;
++    va_start(ap, fmt);
++    vsnprintf(line, sizeof(line), fmt, ap);
++    va_end(ap);
++    if (gLog) os_log(gLog, "%{public}s", line);
++    if (gStderr) fprintf(stderr, "unixnu-osk: %s\n", line);
++}
++
++static bool loadUaBackend(void) {
++    static const char *const kLibs[] = {
++        "/System/Library/PrivateFrameworks/UniversalAccess.framework/Frameworks/UniversalAccessCore.framework/UniversalAccessCore",
++        "/System/Library/PrivateFrameworks/UniversalAccess.framework/UniversalAccess",
++        "/usr/lib/libUniversalAccess.dylib",
++    };
++    memset(&gUa, 0, sizeof(gUa));
++    for (size_t i = 0; i < sizeof(kLibs) / sizeof(kLibs[0]); ++i) {
++        void *handle = dlopen(kLibs[i], RTLD_LAZY | RTLD_LOCAL);
++        if (!handle) continue;
++        UABoolGetFn isEn = (UABoolGetFn)dlsym(handle, "UAVirtualKeyboardIsEnabled");
++        UAVirtualKeyboardSetFn setEn = (UAVirtualKeyboardSetFn)dlsym(handle, "UAVirtualKeyboardSetEnabled");
++        if (!isEn || !setEn) continue;
++        gUa.ready = true;
++        gUa.library = kLibs[i];
++        gUa.isEnabled = isEn;
++        gUa.setEnabled = setEn;
++        gUa.isRunning = (UABoolGetFn)dlsym(handle, "_UniversalAccessAssistiveControlIsRunning");
++        if (!gUa.isRunning) note("_UniversalAccessAssistiveControlIsRunning unavailable: going by the setting alone");
++        gUa.switchControlEnabled = (UABoolGetFn)dlsym(handle, "UASwitchControlIsEnabled");
++        return true;
++    }
++    snprintf(gUa.error, sizeof(gUa.error),
++             "UniversalAccessCore symbols UAVirtualKeyboardIsEnabled/SetEnabled unavailable");
++    return false;
++}
++
++// launchd runs an agent of the login window as root and one of a desktop as its user.
++static bool atLoginWindow(void) { return geteuid() == 0; }
++
++// Without the call that tells, as if the program did what the setting says.
++static bool systemKeyboardRuns(void) { return gUa.isRunning ? gUa.isRunning() : gUa.isEnabled(); }
++
++static bool readBoolProperty(io_service_t service, CFStringRef key, bool *out) {
++    if (!service) return false;
++    CFTypeRef v = IORegistryEntryCreateCFProperty(service, key, kCFAllocatorDefault, 0);
++    bool ok = false;
++    if (v) {
++        if (CFGetTypeID(v) == CFBooleanGetTypeID()) {
++            *out = CFBooleanGetValue((CFBooleanRef)v) != false;
++            ok = true;
++        } else if (CFGetTypeID(v) == CFNumberGetTypeID()) {
++            long n = 0;
++            if (CFNumberGetValue((CFNumberRef)v, kCFNumberLongType, &n)) {
++                *out = (n != 0);
++                ok = true;
++            }
++        }
++        CFRelease(v);
++    }
++    return ok;
++}
++
++static bool readUint32Property(io_service_t service, CFStringRef key, uint32_t *out) {
++    if (!service) return false;
++    CFTypeRef v = IORegistryEntryCreateCFProperty(service, key, kCFAllocatorDefault, 0);
++    bool ok = false;
++    if (v) {
++        if (CFGetTypeID(v) == CFNumberGetTypeID()) {
++            long long n = 0;
++            if (CFNumberGetValue((CFNumberRef)v, kCFNumberLongLongType, &n) && n >= 0) {
++                *out = (uint32_t)n;
++                ok = true;
++            }
++        }
++        CFRelease(v);
++    }
++    return ok;
++}
++
++static void readStringProperty(io_service_t service, CFStringRef key, bool searchParents, char *out, size_t cap) {
++    if (!cap) return;
++    out[0] = '\0';
++    if (!service) return;
++    CFTypeRef v = searchParents
++        ? IORegistryEntrySearchCFProperty(service, kIOServicePlane, key, kCFAllocatorDefault,
++                                          kIORegistryIterateRecursively | kIORegistryIterateParents)
++        : IORegistryEntryCreateCFProperty(service, key, kCFAllocatorDefault, 0);
++    if (v) {
++        if (CFGetTypeID(v) == CFStringGetTypeID()) {
++            CFStringGetCString((CFStringRef)v, out, (CFIndex)cap, kCFStringEncodingUTF8);
++        }
++        CFRelease(v);
++    }
++}
++
++static void hidInspectUsages(io_service_t service,
++                             uint32_t *primaryPage,
++                             uint32_t *primaryUsage,
++                             bool *hasKeyboard) {
++    *primaryPage = 0;
++    *primaryUsage = 0;
++    readUint32Property(service, CFSTR(kIOHIDPrimaryUsagePageKey), primaryPage);
++    readUint32Property(service, CFSTR(kIOHIDPrimaryUsageKey), primaryUsage);
++    if (!hasKeyboard) return;
++    *hasKeyboard = (*primaryPage == kHIDPage_GenericDesktop && *primaryUsage == kHIDUsage_GD_Keyboard);
++    if (*hasKeyboard) return;
++
++    CFTypeRef pairs = IORegistryEntryCreateCFProperty(service, CFSTR(kIOHIDDeviceUsagePairsKey), kCFAllocatorDefault, 0);
++    if (!pairs) return;
++    if (CFGetTypeID(pairs) == CFArrayGetTypeID()) {
++        CFArrayRef arr = (CFArrayRef)pairs;
++        CFIndex count = CFArrayGetCount(arr);
++        for (CFIndex i = 0; i < count; ++i) {
++            CFTypeRef item = CFArrayGetValueAtIndex(arr, i);
++            if (!item || CFGetTypeID(item) != CFDictionaryGetTypeID()) continue;
++            CFDictionaryRef dict = (CFDictionaryRef)item;
++            CFTypeRef p = CFDictionaryGetValue(dict, CFSTR(kIOHIDDeviceUsagePageKey));
++            CFTypeRef u = CFDictionaryGetValue(dict, CFSTR(kIOHIDDeviceUsageKey));
++            long pv = -1, uv = -1;
++            if (p && u &&
++                CFGetTypeID(p) == CFNumberGetTypeID() &&
++                CFGetTypeID(u) == CFNumberGetTypeID() &&
++                CFNumberGetValue((CFNumberRef)p, kCFNumberLongType, &pv) &&
++                CFNumberGetValue((CFNumberRef)u, kCFNumberLongType, &uv) &&
++                pv == kHIDPage_GenericDesktop && uv == kHIDUsage_GD_Keyboard) {
++                *hasKeyboard = true;
++                break;
++            }
++        }
++    }
++    CFRelease(pairs);
++}
++
++static void inspectHidDevice(io_service_t service, ExternalKeyboard *info, bool *hasUsage, bool *isExternal) {
++    memset(info, 0, sizeof(*info));
++    IORegistryEntryGetRegistryEntryID(service, &info->regId);
++    io_name_t cls = {};
++    if (IOObjectGetClass(service, cls) == KERN_SUCCESS) {
++        strlcpy(info->ioClass, cls, sizeof(info->ioClass));
++    }
++    readUint32Property(service, CFSTR(kIOHIDVendorIDKey), &info->vendorId);
++    readUint32Property(service, CFSTR(kIOHIDProductIDKey), &info->productId);
++    readStringProperty(service, CFSTR(kIOHIDTransportKey), true, info->transport, sizeof(info->transport));
++    readStringProperty(service, CFSTR(kIOHIDProductKey), false, info->product, sizeof(info->product));
++    readStringProperty(service, CFSTR(kIOHIDSerialNumberKey), false, info->serial, sizeof(info->serial));
++    readBoolProperty(service, CFSTR(OSK_TOUCH_ON_LOCK_KEY), &info->onLock);
++    hidInspectUsages(service, &info->primaryUsagePage, &info->primaryUsage, hasUsage);
++    bool builtIn = false;
++    readBoolProperty(service, CFSTR(kIOHIDBuiltInKey), &builtIn);
++    CFTypeRef descriptor = IORegistryEntryCreateCFProperty(service, CFSTR(kIOHIDReportDescriptorKey), kCFAllocatorDefault, 0);
++    const bool typesLetters = descriptor && CFGetTypeID(descriptor) == CFDataGetTypeID() &&
++        osk_types_letters(CFDataGetBytePtr(descriptor), (size_t)CFDataGetLength(descriptor));
++    if (descriptor) CFRelease(descriptor);
++    *isExternal = osk_is_external_keyboard(builtIn,
++                                           info->ioClass,
++                                           info->transport,
++                                           info->primaryUsagePage,
++                                           info->primaryUsage,
++                                           typesLetters);
++}
++
++// The one of this login session.
++static bool isTouchKeyboard(const ExternalKeyboard *info) {
++    char user[16];
++    snprintf(user, sizeof(user), "%u", getuid());
++    return strcmp(info->product, TOUCH_KEYBOARD_PRODUCT) == 0 && strcmp(info->serial, user) == 0;
++}
++
++static bool addExternalKeyboard(const ExternalKeyboard *info) {
++    for (unsigned i = 0; i < gExternalCount; ++i) {
++        if (gExternals[i].regId == info->regId) return false;
++    }
++    if (gExternalCount >= kMaxExternalKeyboards) {
++        note("external keyboard table full (%u), ignoring %#llx", gExternalCount, (unsigned long long)info->regId);
++        return false;
++    }
++    gExternals[gExternalCount++] = *info;
++    return true;
++}
++
++static bool removeExternalKeyboard(uint64_t regId, ExternalKeyboard *removed) {
++    for (unsigned i = 0; i < gExternalCount; ++i) {
++        if (gExternals[i].regId == regId) {
++            if (removed) *removed = gExternals[i];
++            gExternals[i] = gExternals[--gExternalCount];
++            return true;
++        }
++    }
++    return false;
++}
++
++static void refreshCoverAttached(void) {
++    bool attached = false;
++    if (gCoverService && readBoolProperty(gCoverService, CFSTR(COVER_ATTACH_KEY), &attached)) {
++        gCoverAttached = attached;
++        gCoverKnown = true;
++    } else {
++        gCoverAttached = false;
++    }
++}
++
++static OskFacts facts(void) {
++    return (OskFacts){
++        .switchControl = gUa.switchControlEnabled && gUa.switchControlEnabled(),
++        .keyboard = gCoverAttached || gExternalCount > 0,
++        .coverUnknown = !gCoverKnown,
++        .loginWindow = atLoginWindow(),
++        .locked = gLocked,
++        .touchKeyboard = gTouchKeyboard,
++        .touchOnLock = gTouchOnLock,
++    };
++}
++
++static const char *stateName(enum OskState state) {
++    return state == OSK_ON ? "on" : state == OSK_OFF ? "off" : "leave";
++}
++
++static void reconcile(const char *trigger);
++
++static void touchKeyboardFailed(const char *trigger) {
++    gTouchKeyboard = OSK_TOUCH_FAILED;
++    reconcile(trigger);
++}
++
++static void startTouchKeyboard(void) {
++    NSWorkspaceOpenConfiguration *how = [NSWorkspaceOpenConfiguration configuration];
++    how.activates = how.addsToRecentItems = NO;
++    [NSWorkspace.sharedWorkspace openApplicationAtURL:[NSURL fileURLWithPath:@TOUCH_KEYBOARD_APP] configuration:how
++        completionHandler:^(NSRunningApplication *app, NSError *error) {
++            if (error) note("starting %s: %s", TOUCH_KEYBOARD_APP, error.description.UTF8String);
++            dispatch_async(dispatch_get_main_queue(), ^{
++                if (error) return touchKeyboardFailed("not-started");
++                static dispatch_source_t exits;
++                exits = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, app.processIdentifier, DISPATCH_PROC_EXIT, dispatch_get_main_queue());
++                dispatch_source_set_event_handler(exits, ^{
++                    dispatch_source_cancel(exits);
++                    if (gTouchKeyboard == OSK_TOUCH_STARTING) touchKeyboardFailed("exited");
++                });
++                dispatch_activate(exits);
++            });
++        }];
++}
++
++static void setTouchKeyboard(bool on) {
++    NSDictionary *ours = @{(__bridge id)kTISPropertyBundleID: @TOUCH_KEYBOARD_ID};
++    NSArray *sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)ours, true));
++    if (!sources.count && on) {
++        const OSStatus error = TISRegisterInputSource((__bridge CFURLRef)[NSURL fileURLWithPath:@TOUCH_KEYBOARD_APP]);
++        if (error) note("registering %s: %d", TOUCH_KEYBOARD_APP, (int)error);
++        sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)ours, true));
++    }
++    TISInputSourceRef source = (__bridge TISInputSourceRef)sources.firstObject;
++    if (!source && on) gTouchKeyboard = OSK_TOUCH_FAILED;
++    if (!source || CFBooleanGetValue(TISGetInputSourceProperty(source, kTISPropertyInputSourceIsSelected)) == on) return;
++    OSStatus error = on ? TISEnableInputSourceWithOptions(source, 2) : TISDeselectInputSource(source);
++    if (on && !error) error = TISSelectInputSource(source);
++    note("touch keyboard %s: %d", on ? "on" : "off", (int)error);
++    if (on && error) gTouchKeyboard = OSK_TOUCH_FAILED;
++}
++
++static void setLockScreen(bool on) {
++    static int token = NOTIFY_TOKEN_INVALID;
++    static bool last = false;
++    if (token != NOTIFY_TOKEN_INVALID && on == last) return;
++    char name[80];
++    osk_lock_screen_name(name, sizeof(name), getuid());
++    uint32_t error = token == NOTIFY_TOKEN_INVALID ? notify_register_check(name, &token) : NOTIFY_STATUS_OK;
++    if (!error) error = notify_set_state(token, on);
++    if (!error) error = notify_post(name);
++    if (!error) last = on;
++    note("touch keyboard %s the lock screen: %u", on ? "on" : "off", error);
++}
++
++// loginwindow opens the keyboard of the login page by a setting of its own (System Settings, Lock Screen, Accessibility options), which
++// nothing had written here. It follows what was last wanted there, so that the next login page neither lacks the keyboard nor shows it
++// for a moment beside the cover. AssistiveControlType 2 is the keyboard.
++static void rememberForLoginWindow(bool on) {
++    static CFStringRef const kDomain = CFSTR("com.apple.loginwindow"), kKey = CFSTR("accessibilitySettings");
++    id old = CFBridgingRelease(CFPreferencesCopyValue(kKey, kDomain, kCFPreferencesAnyUser, kCFPreferencesCurrentHost));
++    NSMutableDictionary *settings = [old isKindOfClass:NSDictionary.class] ? [old mutableCopy] : [NSMutableDictionary new];
++    [settings addEntriesFromDictionary:on ? @{@"virtualKeyboardOnOff": @YES, @"AssistiveControlType": @2} : @{@"virtualKeyboardOnOff": @NO}];
++    if ([settings isEqual:old]) return;
++    CFPreferencesSetValue(kKey, (__bridge CFDictionaryRef)settings, kDomain, kCFPreferencesAnyUser, kCFPreferencesCurrentHost);
++    const bool saved = CFPreferencesSynchronize(kDomain, kCFPreferencesAnyUser, kCFPreferencesCurrentHost);
++    note("the login window's own setting: keyboard %s, saved=%d", on ? "on" : "off", saved);
++}
++
++static void reconcile(const char *trigger) {
++    if (!gUa.ready) return;
++    const OskFacts before = facts();
++    const OskTarget wanted = osk_target(before);
++    if (wanted.touch != OSK_LEAVE) setTouchKeyboard(wanted.touch == OSK_ON);
++    if (osk_starts_touch(&gTouchKeyboard, wanted.touch == OSK_ON || osk_wants_touch_app(before))) startTouchKeyboard();
++
++    const OskFacts now = facts();
++    const OskTarget target = osk_target(now);
++    setLockScreen(target.lockScreen);
++    if (now.loginWindow && target.system != OSK_LEAVE) rememberForLoginWindow(target.system == OSK_ON);
++    const bool enabled = gUa.isEnabled(), running = systemKeyboardRuns();
++    if (!osk_switches(&gSystemWanted, target.system, enabled, running)) return;
++    gUa.setEnabled(target.system == OSK_ON, false, true, true);
++    note("trigger=%s keyboard=%d login=%d locked=%d touch-keyboard=%d -> system keyboard %s, enabled=%d->%d running=%d->%d", trigger,
++         now.keyboard, now.loginWindow, now.locked, now.touchKeyboard == OSK_TOUCH_THERE, stateName(target.system), enabled,
++         gUa.isEnabled(), running, systemKeyboardRuns());
++}
++
++static void coverInterestCallback(void *ctx, io_service_t service, natural_t messageType, void *argument) {
++    (void)ctx;
++    (void)service;
++    (void)argument;
++    if (messageType == kIOMessageServiceIsTerminated) {
++        note("%s terminated", COVER_CLASS);
++        if (gCoverInterest) IOObjectRelease(gCoverInterest);
++        if (gCoverService) IOObjectRelease(gCoverService);
++        gCoverInterest = 0;
++        gCoverService = 0;
++        gCoverAttached = false;
++        gCoverKnown = true;
++        if (gRunning) reconcile("cover-terminated");
++        return;
++    }
++    if (messageType == kIOMessageServicePropertyChange) {
++        const bool prev = gCoverAttached;
++        refreshCoverAttached();
++        if (prev != gCoverAttached) {
++            note("%s %s=%d", COVER_CLASS, COVER_ATTACH_KEY, gCoverAttached ? 1 : 0);
++        }
++        if (gRunning) reconcile("cover-property");
++    }
++}
++
++static void uaChangedCallback(CFNotificationCenterRef center, void *observer, CFNotificationName name,
++                              const void *object, CFDictionaryRef userInfo) {
++    (void)center;
++    (void)observer;
++    (void)name;
++    (void)object;
++    // Our own SHOW or HIDE is not a change by the user.
++    CFNumberRef pid = userInfo ? CFDictionaryGetValue(userInfo, CFSTR("pid")) : NULL;
++    int poster = 0;
++    if (pid && CFGetTypeID(pid) == CFNumberGetTypeID() && CFNumberGetValue(pid, kCFNumberIntType, &poster) &&
++        poster == getpid()) {
++        return;
++    }
++    CFPreferencesAppSynchronize(UA_DOMAIN);
++    if (gRunning) reconcile("ua-changed");
++}
++
++#define SCREEN_LOCKED CFSTR("com.apple.screenIsLocked")
++#define SCREEN_UNLOCKED CFSTR("com.apple.screenIsUnlocked")
++
++static void lockCallback(CFNotificationCenterRef center, void *observer, CFNotificationName name, const void *object,
++                         CFDictionaryRef userInfo) {
++    (void)center;
++    (void)observer;
++    (void)object;
++    (void)userInfo;
++    gLocked = CFEqual(name, SCREEN_LOCKED);
++    if (!gLocked) osk_unlocked(&gTouchKeyboard, gTouchDevice != 0);
++    reconcile(gLocked ? "locked" : "unlocked");
++}
++
++static void readLocked(void) {
++    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
++    gLocked = [session[@"CGSSessionScreenIsLocked"] boolValue];
++}
++
++static void drainCoverIterator(io_iterator_t iterator, bool notifyReconcile) {
++    bool foundNew = false;
++    for (io_service_t s; (s = IOIteratorNext(iterator));) {
++        if (gCoverService) {
++            IOObjectRelease(s);
++            continue;
++        }
++        gCoverService = s;
++        IOServiceAddInterestNotification(gPort, s, kIOGeneralInterest, coverInterestCallback, NULL, &gCoverInterest);
++        refreshCoverAttached();
++        note("watching %s (%s=%d)", COVER_CLASS, COVER_ATTACH_KEY, gCoverAttached ? 1 : 0);
++        foundNew = true;
++    }
++    if (foundNew && notifyReconcile && gRunning) reconcile("cover-matched");
++}
++
++static void coverMatchedCallback(void *ctx, io_iterator_t iterator) {
++    (void)ctx;
++    drainCoverIterator(iterator, true);
++}
++
++static void drainHidMatched(io_iterator_t iterator, bool notifyReconcile) {
++    bool changed = false;
++    for (io_service_t s; (s = IOIteratorNext(iterator));) {
++        ExternalKeyboard info;
++        bool isExternal = false;
++        inspectHidDevice(s, &info, NULL, &isExternal);
++        IOObjectRelease(s);
++        if (isTouchKeyboard(&info)) {
++            gTouchDevice = info.regId;
++            gTouchKeyboard = OSK_TOUCH_THERE;
++            gTouchOnLock = info.onLock;
++            changed = true;
++        }
++        if (isExternal && addExternalKeyboard(&info)) {
++            note("external keyboard added: reg=%#llx class=%s vid=%#06x pid=%#06x primary=%u/%u transport=%s product=%s (total=%u)",
++                 (unsigned long long)info.regId, info.ioClass, info.vendorId, info.productId,
++                 info.primaryUsagePage, info.primaryUsage,
++                 info.transport[0] ? info.transport : "-", info.product[0] ? info.product : "-", gExternalCount);
++            changed = true;
++        }
++    }
++    if (changed && notifyReconcile && gRunning) reconcile("hid-added");
++}
++
++static void drainHidTerminated(io_iterator_t iterator, bool notifyReconcile) {
++    bool changed = false;
++    for (io_service_t s; (s = IOIteratorNext(iterator));) {
++        uint64_t regId = 0;
++        IORegistryEntryGetRegistryEntryID(s, &regId);
++        IOObjectRelease(s);
++        if (regId == gTouchDevice) {
++            gTouchDevice = 0;
++            gTouchKeyboard = OSK_TOUCH_FAILED;
++            changed = true;
++        }
++        ExternalKeyboard removed;
++        if (removeExternalKeyboard(regId, &removed)) {
++            note("external keyboard removed: reg=%#llx class=%s vid=%#06x pid=%#06x (total=%u)",
++                 (unsigned long long)removed.regId, removed.ioClass, removed.vendorId, removed.productId, gExternalCount);
++            changed = true;
++        }
++    }
++    if (changed && notifyReconcile && gRunning) reconcile("hid-removed");
++}
++
++static void hidMatchedCallback(void *ctx, io_iterator_t iterator) {
++    (void)ctx;
++    drainHidMatched(iterator, true);
++}
++
++static void hidTerminatedCallback(void *ctx, io_iterator_t iterator) {
++    (void)ctx;
++    drainHidTerminated(iterator, true);
++}
++
++static void scanSnapshot(bool verboseProbe) {
++    gCoverAttached = false;
++    gCoverKnown = true;
++    gExternalCount = 0;
++    gTouchKeyboard = OSK_TOUCH_FAILED;
++    readLocked();
++
++    io_service_t cover = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(COVER_CLASS));
++    bool coverFound = false;
++    if (cover) {
++        coverFound = true;
++        readBoolProperty(cover, CFSTR(COVER_ATTACH_KEY), &gCoverAttached);
++        IOObjectRelease(cover);
++    }
++
++    if (verboseProbe) {
++        printf("unixnu-osk --probe\n");
++        printf("  session: %s\n", atLoginWindow() ? "loginwindow" : "aqua");
++        printf("  backend: %s\n", gUa.ready ? gUa.library : gUa.error);
++        if (gUa.ready) {
++            printf("  osk: enabled=%d running=%d switch-control=%d\n",
++                   gUa.isEnabled() ? 1 : 0,
++                   systemKeyboardRuns() ? 1 : 0,
++                   (gUa.switchControlEnabled && gUa.switchControlEnabled()) ? 1 : 0);
++        }
++        printf("  cover: %s %s=%d\n", coverFound ? "found" : "absent", COVER_ATTACH_KEY, gCoverAttached ? 1 : 0);
++        printf("  keyboard HID devices:\n");
++    }
++
++    io_iterator_t it = 0;
++    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOHIDDevice"), &it) == KERN_SUCCESS) {
++        for (io_service_t s; (s = IOIteratorNext(it));) {
++            ExternalKeyboard info;
++            bool hasUsage = false, isExternal = false;
++            inspectHidDevice(s, &info, verboseProbe ? &hasUsage : NULL, &isExternal);
++            IOObjectRelease(s);
++            if (isExternal) addExternalKeyboard(&info);
++            if (isTouchKeyboard(&info)) {
++                gTouchKeyboard = OSK_TOUCH_THERE;
++                gTouchOnLock = info.onLock;
++            }
++            if (verboseProbe && hasUsage) {
++                printf("    reg=%#llx class=%s vid=%#06x pid=%#06x primary=%u/%u transport=%s product=\"%s\" external=%s\n",
++                       (unsigned long long)info.regId, info.ioClass, info.vendorId, info.productId,
++                       info.primaryUsagePage, info.primaryUsage,
++                       info.transport[0] ? info.transport : "-", info.product[0] ? info.product : "-",
++                       isExternal ? "yes" : "no");
++            }
++        }
++        IOObjectRelease(it);
++    }
++
++    if (verboseProbe) {
++        const OskFacts now = facts();
++        const OskTarget target = osk_target(now);
++        printf("  external-keyboards: %u\n", gExternalCount);
++        printf("  login=%d locked=%d touch-keyboard=%d on-lock=%d\n", now.loginWindow, now.locked, now.touchKeyboard == OSK_TOUCH_THERE,
++               now.touchOnLock);
++        printf("  target: touch=%s lock-screen=%d system=%s\n", stateName(target.touch), target.lockScreen, stateName(target.system));
++    }
++}
++
++int main(int argc, char **argv) {
++    @autoreleasepool {
++        bool doProbe = false, doOnce = false;
++        for (int i = 1; i < argc; ++i) {
++            if (strcmp(argv[i], "--probe") == 0) doProbe = true;
++            else if (strcmp(argv[i], "--once") == 0) doOnce = true;
++            else if (strcmp(argv[i], "--stderr") == 0) gStderr = true;
++            else {
++                fprintf(stderr, "usage: unixnu-osk [--probe | --once] [--stderr]\n");
++                return 2;
++            }
++        }
++
++        gLog = os_log_create(APP_ID, "daemon");
++        loadUaBackend();
++
++        if (doProbe) {
++            scanSnapshot(true);
++            return gUa.ready ? 0 : 1;
++        }
++
++        if (!gUa.ready) {
++            note("%s; exiting cleanly", gUa.error);
++            return doOnce ? 1 : 0;
++        }
++
++        if (doOnce) {
++            scanSnapshot(false);
++            reconcile("startup");
++            return 0;
++        }
++
++        gPort = IONotificationPortCreate(kIOMainPortDefault);
++        if (!gPort) {
++            note("IONotificationPortCreate failed");
++            return 1;
++        }
++        IONotificationPortSetDispatchQueue(gPort, dispatch_get_main_queue());
++
++        // Arm IOKit matching/termination watchers and drain initial iterators before reconciling.
++        // Arm termination before first-match so a device removed during startup cannot be missed.
++        if (IOServiceAddMatchingNotification(gPort, kIOTerminatedNotification,
++                                             IOServiceMatching("IOHIDDevice"),
++                                             hidTerminatedCallback, NULL, &gHidTermIter) == KERN_SUCCESS) {
++            for (io_service_t s; (s = IOIteratorNext(gHidTermIter));) IOObjectRelease(s);
++        }
++        if (IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification,
++                                             IOServiceMatching(COVER_CLASS),
++                                             coverMatchedCallback, NULL, &gCoverMatchIter) == KERN_SUCCESS) {
++            drainCoverIterator(gCoverMatchIter, false);
++        }
++        if (IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification,
++                                             IOServiceMatching("IOHIDDevice"),
++                                             hidMatchedCallback, NULL, &gHidMatchIter) == KERN_SUCCESS) {
++            drainHidMatched(gHidMatchIter, false);
++        }
++
++        CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), NULL, uaChangedCallback, UA_CHANGED,
++                                        NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
++        // The state after the observers, so that no change falls between the two.
++        CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), NULL, lockCallback, SCREEN_LOCKED,
++                                        NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
++        CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), NULL, lockCallback, SCREEN_UNLOCKED,
++                                        NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
++        readLocked();
++
++        gRunning = true;
++        note("started (session=%s cover=%s ext=%u touch-keyboard=%d on-lock=%d locked=%d system-keyboard=%d running=%d)",
++             atLoginWindow() ? "loginwindow" : "aqua", !gCoverKnown ? "unknown" : gCoverAttached ? "on" : "off",
++             gExternalCount, gTouchKeyboard == OSK_TOUCH_THERE, gTouchOnLock, gLocked, gUa.isEnabled(), systemKeyboardRuns());
++        reconcile("startup");
++        // ShengKeyboardCover publishes the cover state on its HID device when it starts. If it is not there to answer,
++        // there still has to be a way to type.
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
++            if (gCoverKnown) return;
++            gCoverKnown = true;
++            reconcile("no-answer-about-the-cover");
++        });
++        // The distributed center delivers on the main run loop, which also drains the main queue.
++        CFRunLoopRun();
++    }
++    return 0;
++}
+diff --git a/userland/osk/org.unixnu.osk.plist b/userland/osk/org.unixnu.osk.plist
+new file mode 100644
+--- /dev/null
++++ b/userland/osk/org.unixnu.osk.plist
+@@ -0,0 +1,25 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
++<!-- Event-driven LaunchAgent that shows the macOS Accessibility Keyboard when
++     neither the magnetic cover nor an external physical keyboard is attached. -->
++<plist version="1.0">
++<dict>
++  <key>Label</key><string>org.unixnu.osk</string>
++  <key>ProgramArguments</key>
++  <array>
++    <string>/private/var/ngpu/bin/unixnu-osk</string>
++  </array>
++  <key>LimitLoadToSessionType</key>
++  <array>
++    <string>LoginWindow</string>
++    <string>Aqua</string>
++  </array>
++  <key>RunAtLoad</key><true/>
++  <key>KeepAlive</key>
++  <dict>
++    <key>SuccessfulExit</key><false/>
++  </dict>
++  <key>ThrottleInterval</key><integer>10</integer>
++</dict>
++</plist>
+diff --git a/userland/osk/tests/osk_policy.cpp b/userland/osk/tests/osk_policy.cpp
+new file mode 100644
+--- /dev/null
++++ b/userland/osk/tests/osk_policy.cpp
+@@ -0,0 +1,178 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host tests for the choice of the on-screen keyboard and HID keyboard classification.
++#include "../OskPolicy.h"
++#include <cassert>
++#include <cstdio>
++#include <initializer_list>
++#include <vector>
++
++static void testDeviceClassification() {
++    const char *const usb = "AppleUserHIDDevice";
++    // Non-keyboard HID devices and boundary usages are ignored.
++    assert(!osk_is_external_keyboard(false, usb, "USB", 1u, 2u, true));
++    assert(!osk_is_external_keyboard(false, usb, "USB", 0u, 0u, true));
++    assert(!osk_is_external_keyboard(false, usb, "USB", 0u, 6u, true));
++    assert(!osk_is_external_keyboard(false, usb, "USB", 1u, 0u, true));
++    assert(!osk_is_external_keyboard(false, usb, "USB", 1u, 7u, true));   // Keypad (not Keyboard)
++    assert(!osk_is_external_keyboard(false, usb, "USB", 2u, 6u, true));   // Non-Generic-Desktop page
++    assert(!osk_is_external_keyboard(false, usb, "USB", 6u, 1u, true));   // Swapped page/usage
++
++    // The tablet's own cover, published whether it is on or off and without Built-In, never counts as external.
++    assert(!osk_is_external_keyboard(false, "ShengKeyboardCover", "I2C", 1u, 6u, true));
++    assert(!osk_is_external_keyboard(false, "ShengKeyboardCover", "", 1u, 6u, true));
++    // Built-In wins over transport.
++    assert(!osk_is_external_keyboard(true, usb, "SPI", 1u, 6u, true));
++    assert(!osk_is_external_keyboard(true, usb, "Bluetooth", 1u, 6u, true));
++    // Software/virtual keyboards never suppress OSK.
++    assert(!osk_is_external_keyboard(false, usb, "Virtual", 1u, 6u, true));
++
++    // Mice, pointers, gamepads, consumer remotes, digitizers.
++    assert(!osk_is_external_keyboard(false, usb, "Bluetooth Low Energy", 1u, 2u, true));
++    assert(!osk_is_external_keyboard(false, usb, "Bluetooth Low Energy", 1u, 1u, true));
++    assert(!osk_is_external_keyboard(false, usb, "Bluetooth", 1u, 5u, true));
++    assert(!osk_is_external_keyboard(false, usb, "Bluetooth Low Energy", 12u, 1u, true));
++    assert(!osk_is_external_keyboard(false, usb, "USB", 13u, 2u, true));
++
++    // A device that calls itself a keyboard but has no letter keys is a pen's button or a mouse's macro pad.
++    assert(!osk_is_external_keyboard(false, usb, "Bluetooth Low Energy", 1u, 6u, false));
++    assert(!osk_is_external_keyboard(false, usb, "USB", 1u, 6u, false));
++
++    // Real external USB and Bluetooth keyboards count; a missing class name or transport does not hide them.
++    assert(osk_is_external_keyboard(false, usb, "USB", 1u, 6u, true));
++    assert(osk_is_external_keyboard(false, usb, "Bluetooth Low Energy", 1u, 6u, true));
++    assert(osk_is_external_keyboard(false, "", "", 1u, 6u, true));
++}
++
++static void testLetters() {
++    const auto types = [](std::initializer_list<uint8_t> d) { return osk_types_letters(d.begin(), d.size()); };
++    // The first OnePlus Pencil: five slots for F21 alone.
++    assert(!types({0x05, 1, 0x09, 6, 0xa1, 1, 0x85, 2, 0x95, 5, 0x75, 8, 0x15, 0, 0x25, 0x70, 0x05, 7, 0x19, 0x70, 0x29, 0x70, 0x81, 0, 0xc0}));
++    // The boot keyboard of HID 1.11, appendix E.6: modifiers, LEDs, then six slots for the keys 0 to 101.
++    assert(types({0x05, 1, 0x09, 6, 0xa1, 1, 0x05, 7, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 8, 0x81, 2,
++                  0x95, 5, 0x05, 8, 0x19, 1, 0x29, 5, 0x91, 2, 0x95, 6, 0x75, 8, 0x25, 0x65, 0x05, 7, 0x19, 0, 0x29, 0x65, 0x81, 0, 0xc0}));
++    assert(types({0x05, 7, 0x19, 4, 0x2a, 0xff, 0, 0x81, 2}));     // a bit for each key, two-byte maximum
++    assert(types({0x05, 7, 0x09, 4, 0x81, 2}));
++    assert(!types({0x05, 7, 0x19, 0, 0x29, 0x65, 0x91, 0}));       // an output is not a key
++    assert(!types({0x05, 9, 0x19, 1, 0x29, 5, 0x81, 2}));          // mouse buttons 1 to 5
++    assert(!types({0x05, 7, 0x19, 0, 0x2a, 0xff}));                // cut short
++    assert(!types({}));
++    // Logitech's M585 mouse: keys 0 to 164 and no light. With lights it is a keyboard that has a touchpad.
++    std::vector<uint8_t> m585 = {
++        5, 1, 9, 6, 0xa1, 1, 0x85, 1, 5, 7, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0, 0x25, 1, 0x75, 1,
++        0x95, 8, 0x81, 2, 0x95, 6, 0x75, 8, 0x15, 0, 0x26, 0xa4, 0, 5, 7, 0x19, 0, 0x2a, 0xa4, 0,
++        0x81, 0, 0xc0, 5, 1, 9, 2, 0xa1, 1, 0x85, 2, 9, 1, 0xa1, 0, 0x95, 0x10, 0x75, 1, 0x15,
++        0, 0x25, 1, 5, 9, 0x19, 1, 0x29, 0x10, 0x81, 2, 5, 1, 0x16, 1, 0xf8, 0x26, 0xff, 7, 0x75,
++        0x0c, 0x95, 2, 9, 0x30, 9, 0x31, 0x81, 6, 0x15, 0x81, 0x25, 0x7f, 0x75, 8, 0x95, 1, 9, 0x38, 0x81,
++        6, 0x95, 1, 5, 0x0c, 0x0a, 0x38, 2, 0x81, 6, 0xc0, 0xc0, 6, 0x43, 0xff, 0x0a, 2, 2, 0xa1, 1,
++        0x85, 0x11, 0x75, 8, 0x95, 0x13, 0x15, 0, 0x26, 0xff, 0, 9, 2, 0x81, 0, 9, 2, 0x91, 0, 0xc0};
++    assert(!osk_types_letters(m585.data(), m585.size()));
++    for (const uint8_t b : {0x05, 8, 0x19, 1, 0x29, 5, 0x91, 2}) m585.push_back(b);
++    assert(osk_types_letters(m585.data(), m585.size()));
++}
++
++static void testRules() {
++    // Every row of the rules, with each of the facts a row does not look at both ways.
++    for (unsigned bits = 0; bits < 64; ++bits) {
++        for (const auto touchKeyboard : {OSK_TOUCH_ABSENT, OSK_TOUCH_STARTING, OSK_TOUCH_THERE, OSK_TOUCH_FAILED}) {
++            const bool switchControl = bits & 1, keyboard = bits & 2, coverUnknown = bits & 4, loginWindow = bits & 8,
++                       locked = bits & 16, touchOnLock = bits & 32;
++            OskTarget want;
++            if (switchControl || (coverUnknown && !keyboard)) want = {OSK_LEAVE, false, OSK_LEAVE};
++            else if (keyboard) want = {OSK_OFF, false, OSK_OFF};
++            else if (loginWindow) want = {OSK_LEAVE, false, OSK_ON};
++            else if (locked && touchKeyboard != OSK_TOUCH_THERE) want = {OSK_ON, false, OSK_ON};
++            else if (locked && touchOnLock) want = {OSK_LEAVE, true, OSK_OFF};
++            else if (locked) want = {OSK_LEAVE, false, OSK_ON};
++            else if (touchKeyboard == OSK_TOUCH_FAILED) want = {OSK_ON, false, OSK_ON};
++            else want = {OSK_ON, false, OSK_OFF};
++            const OskTarget target = osk_target({switchControl, keyboard, coverUnknown, loginWindow, locked, touchKeyboard, touchOnLock});
++            assert(target.touch == want.touch && target.lockScreen == want.lockScreen && target.system == want.system);
++            // Without a keyboard there is always one on the screen when a password is to be typed, and never both.
++            if (!switchControl && !keyboard && !coverUnknown && (loginWindow || locked)) {
++                assert(target.lockScreen != (target.system == OSK_ON));
++            }
++        }
++    }
++}
++
++// The daemon starts the touch keyboard once, and only where it is wanted: after a failure the system does.
++static void testStart() {
++    OskTouchKeyboard touch = OSK_TOUCH_ABSENT;
++    assert(!osk_starts_touch(&touch, false) && touch == OSK_TOUCH_ABSENT);
++    assert(osk_starts_touch(&touch, true) && touch == OSK_TOUCH_STARTING);
++    for (const auto state : {OSK_TOUCH_STARTING, OSK_TOUCH_THERE, OSK_TOUCH_FAILED}) {
++        touch = state;
++        assert(!osk_starts_touch(&touch, true) && touch == state);
++    }
++    // Unlocking gives a failed one another start, and leaves the others alone.
++    for (const auto state : {OSK_TOUCH_ABSENT, OSK_TOUCH_STARTING, OSK_TOUCH_THERE, OSK_TOUCH_FAILED}) {
++        touch = state;
++        osk_unlocked(&touch, false);
++        assert(touch == (state == OSK_TOUCH_FAILED ? OSK_TOUCH_ABSENT : state));
++        touch = state;
++        osk_unlocked(&touch, true);
++        assert(touch == (state == OSK_TOUCH_FAILED ? OSK_TOUCH_THERE : state));
++    }
++}
++
++// On the desktop, the menu-bar toggle still needs TouchKeyboard running while a physical keyboard is present.
++static void testTouchApp() {
++    for (unsigned bits = 0; bits < 64; ++bits) {
++        for (const auto touchKeyboard : {OSK_TOUCH_ABSENT, OSK_TOUCH_STARTING, OSK_TOUCH_THERE, OSK_TOUCH_FAILED}) {
++            const bool switchControl = bits & 1, keyboard = bits & 2, coverUnknown = bits & 4, loginWindow = bits & 8,
++                       locked = bits & 16, touchOnLock = bits & 32;
++            const OskFacts now = {switchControl, keyboard, coverUnknown, loginWindow, locked, touchKeyboard, touchOnLock};
++            const bool wantApp = !switchControl && !loginWindow && !locked;
++            assert(osk_wants_touch_app(now) == wantApp);
++            OskTouchKeyboard state = OSK_TOUCH_ABSENT;
++            assert(osk_starts_touch(&state, osk_wants_touch_app(now)) == wantApp);
++            assert(state == (wantApp ? OSK_TOUCH_STARTING : OSK_TOUCH_ABSENT));
++        }
++    }
++    // Physical keyboard attached on the desktop: start the app for its menu-bar icon, keep auto-raise and fallback off.
++    for (const auto state : {OSK_TOUCH_ABSENT, OSK_TOUCH_STARTING, OSK_TOUCH_THERE, OSK_TOUCH_FAILED}) {
++        const OskFacts now = {false, true, false, false, false, state, false};
++        const OskTarget target = osk_target(now);
++        assert(osk_wants_touch_app(now));
++        assert(target.touch == OSK_OFF && target.system == OSK_OFF);
++    }
++}
++
++// The system's keyboard through SEQUENCE: what is wanted, whether the setting is on and the program runs, whether it has to be switched.
++struct Step {
++    OskState wanted;
++    bool enabled, running, switches;
++};
++
++static void testSystemKeyboard() {
++    const Step sequence[] = {
++        {OSK_OFF, true, true, true},       // at startup with a keyboard attached, still on from the last session
++        {OSK_OFF, true, true, false},      // the user opened it
++        {OSK_OFF, false, false, false},    // and closed it
++        {OSK_ON, false, false, true},      // the only way to type
++        {OSK_ON, true, true, false},
++        {OSK_ON, false, false, true},      // the user closed it: it comes back
++        {OSK_ON, true, false, true},       // its program ended, or never started
++        {OSK_OFF, true, true, true},       // the touch keyboard or a real one is there
++        {OSK_LEAVE, false, false, false},  // Switch Control is on
++        {OSK_LEAVE, true, true, false},
++        {OSK_ON, false, true, true},
++        {OSK_OFF, false, true, true},      // the program without the setting goes too
++    };
++    OskState last = OSK_LEAVE;
++    for (const Step &step : sequence) assert(osk_switches(&last, step.wanted, step.enabled, step.running) == step.switches);
++    // The login page after a restart: the setting is still on from the time before, and nothing runs yet (start 35).
++    last = OSK_LEAVE;
++    assert(osk_switches(&last, OSK_ON, true, false));
++}
++
++int main() {
++    testDeviceClassification();
++    testLetters();
++    testRules();
++    testStart();
++    testTouchApp();
++    testSystemKeyboard();
++    std::puts("osk policy PASS");
++    return 0;
++}
+diff --git a/userland/osk/tests/touch_keys.cpp b/userland/osk/tests/touch_keys.cpp
+new file mode 100644
+--- /dev/null
++++ b/userland/osk/tests/touch_keys.cpp
+@@ -0,0 +1,266 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host tests for where the touch keyboard's keys are and what fingers on them send.
++#include "../TouchKeys.h"
++#include <array>
++#include <cassert>
++#include <cmath>
++#include <cstdio>
++#include <set>
++#include <vector>
++
++enum : unsigned { kA = 0x04, kB = 0x05, kShift = 0xe1, kRightShift = 0xe5, kOption = 0xe2, kCommand = 0xe3 };
++
++static unsigned keyOf(unsigned usage) {
++    for (unsigned key = 0; key < kTouchKeyCount; ++key)
++        if (kTouchKeys[key].usage == usage) return key;
++    assert(!"no such key");
++    return 0;
++}
++
++static void testLayout() {
++    unsigned quarters[kTouchRows] = {}, row = 0, before = kTouchWhole;
++    std::set<unsigned> usages;
++    for (const TouchKey &key : kTouchKeys) {
++        assert(key.row == row || key.row == row + 1);  // touch_rect takes a row's keys to be neighbours in the table
++        row = key.row;
++        assert((before == kTouchUpper) == (key.part == kTouchLower));  // the two halves of one place
++        before = key.part;
++        if (key.part != kTouchLower) quarters[row] += key.quarters;
++        assert(usages.insert(key.usage).second);
++        assert((key.name == nullptr) == (key.mac != kTouchNoCode) && (key.name || !key.symbol));
++    }
++    // The function keys in their order, and what is above what on a MacBook: a digit's column is half a key left of its letter's.
++    for (unsigned n = 0; n < kTouchMediaCount; ++n) assert(keyOf(kTouchF1 + n) == keyOf(kTouchF1) + n && touch_is_function(keyOf(kTouchF1 + n)));
++    const auto at = [](unsigned usage) { return touch_rect(keyOf(usage), 58, 17); };
++    assert(at(0x1e).x == 4 && at(0x14).x == 6 && at(kA).x == 7 && at(0x1d).x == 9);
++    assert(at(kTouchUp).x == at(kTouchDown).x && at(kTouchUp).y + at(kTouchUp).h == at(kTouchDown).y && at(kTouchUp).h == 1.5f);
++    assert(at(kTouchLeft).x + 4 == at(kTouchUp).x && at(kTouchRight).x == at(kTouchUp).x + 4 && at(kTouchRight).h == 3);
++    for (unsigned sum : quarters) assert(sum == kTouchRowQuarters);
++
++    const float screens[][2] = {{1696, 1200}, {1200, 1696}, {3392, 2400}, {2400, 3392}, {1132, 800}, {800, 1132}, {1440, 900}, {900, 1440}};
++    for (const auto &screen : screens) {
++        const auto [w, h] = touch_size(screen[0], screen[1], 0);
++        assert(h > 0 && h <= screen[1] * 0.4f && w > 0 && w <= screen[0]);
++        // Lying, the keyboard leaves room beside it; standing, it needs all of the width or nearly. The keys are a little lower than wide.
++        assert(screen[0] > screen[1] ? w < screen[0] * 0.65f : w > screen[0] * 0.9f);
++        assert(std::fabs(touch_row_height(h) - w * 4 / kTouchRowQuarters * 0.9f) <= 1.51f);
++        double area = 0;
++        for (unsigned a = 0; a < kTouchKeyCount; ++a) {
++            const TouchRect r = touch_rect(a, w, h);
++            assert(r.x >= 0 && r.y >= 0 && r.x + r.w <= w + 0.01f && r.y + r.h <= h + 0.01f);
++            area += double(r.w) * r.h;
++            assert(touch_hit(r.x + r.w / 2, r.y + r.h / 2, w, h) == a);
++            for (unsigned b = 0; b < a; ++b) {
++                const TouchRect o = touch_rect(b, w, h);
++                assert(r.x + 0.01f >= o.x + o.w || o.x + 0.01f >= r.x + r.w || r.y + 0.01f >= o.y + o.h || o.y + 0.01f >= r.y + r.h);
++            }
++        }
++        // As much as the keyboard and no overlap: no gap either.
++        assert(std::fabs(area / (double(w) * h) - 1) < 1e-4);
++        assert(touch_hit(-1, h / 2, w, h) == kTouchKeyCount && touch_hit(w / 2, h, w, h) == kTouchKeyCount);
++    }
++}
++
++// This tablet's screen in points, and the setting for another size.
++static void testSize() {
++    const TouchSize usual = touch_size(1440, 900, 0);
++    assert(usual.width == 921 && usual.height == 323);
++    assert(touch_size(1440, 900, 60).width < usual.width && touch_size(1440, 900, 80).height > usual.height);
++    const TouchSize whole = touch_size(1440, 900, 100);
++    assert(whole.width == 1440 && whole.height == 357);
++    for (const long nonsense : {-1L, 1L, 44L, 101L, 100000L}) assert(touch_size(1440, 900, nonsense).width == usual.width);
++}
++
++// The input bits the descriptor declares, and a usage in them at the place the report has it.
++static void testDescriptor() {
++    unsigned size = 0, count = 0, input = 0, output = 0;
++    for (unsigned i = 0; i < sizeof(kTouchDescriptor);) {
++        const uint8_t item = kTouchDescriptor[i], length = item & 3;
++        const uint8_t value = length ? kTouchDescriptor[i + 1] : 0;
++        if ((item & 0xfc) == 0x74) size = value;
++        if ((item & 0xfc) == 0x94) count = value;
++        if ((item & 0xfc) == 0x80) input += size * count;
++        if ((item & 0xfc) == 0x90) output += size * count;
++        i += 1 + length;
++    }
++    assert(input == 8 * sizeof(TouchReport) && sizeof(TouchReport) == 16 && output == 8);
++    for (const TouchKey &key : kTouchKeys)
++        assert(key.usage < 8 * sizeof(TouchReport::keys) || (key.usage >= kTouchModifiers && key.usage < kTouchModifiers + 8) ||
++               key.usage >= kTouchGlobe);
++}
++
++// Fingers on the keys, and the reports they sent.
++struct Hands {
++    TouchState state = {};
++    std::vector<TouchReport> sent;
++
++    void take(TouchReports out) {
++        assert(out.count <= 3);
++        for (unsigned i = 0; i < out.count; ++i) {
++            // A modifier and a key never change together: which came first would be the system's guess.
++            const TouchReport before = sent.empty() ? TouchReport{} : sent.back(), &after = out.report[i];
++            const bool keys = memcmp(before.keys, after.keys, sizeof(after.keys)) || before.fn != after.fn ||
++                              memcmp(before.media, after.media, sizeof(after.media));
++            assert(keys != (before.modifiers != after.modifiers));
++            sent.push_back(after);
++        }
++        assert(sent.empty() || !memcmp(&sent.back(), &state.now, sizeof(state.now)));
++    }
++    void down(unsigned usage) { take(touch_down(&state, keyOf(usage))); }
++    void up(unsigned usage, bool tapped = true) { take(touch_up(&state, keyOf(usage), tapped)); }
++    void tap(unsigned usage) { down(usage), up(usage); }
++    bool has(unsigned usage) const {
++        const TouchReport &r = state.now;
++        if (usage >= kTouchModifiers) return r.modifiers >> (usage - kTouchModifiers) & 1;
++        return usage >= kTouchMedia ? r.media[(usage - kTouchMedia) / 8] >> usage % 8 & 1 : r.keys[usage / 8] >> usage % 8 & 1;
++    }
++    bool idle() const { return !memcmp(&state.now, std::array<uint8_t, sizeof(TouchReport)>{}.data(), sizeof(TouchReport)); }
++};
++
++static void testKeys() {
++    Hands h;
++    // The second key goes down before the first lifts, as in fast typing.
++    h.down(kA), h.down(kB);
++    assert(h.has(kA) && h.has(kB));
++    h.up(kA);
++    assert(!h.has(kA) && h.has(kB));
++    h.up(kB);
++    assert(h.idle() && h.sent.size() == 4);
++
++    // A second finger on a key that is down types it again, and the key is up when both have lifted.
++    h.sent.clear();
++    h.down(kA), h.down(kA);
++    assert(h.sent.size() == 3 && h.has(kA));
++    h.up(kA);
++    assert(h.has(kA));
++    h.up(kA);
++    assert(h.idle());
++
++    h.down(kTouchGlobe);
++    assert(h.state.now.fn == 1);
++    h.up(kTouchGlobe);
++    assert(h.idle());
++}
++
++static void testTappedModifiers() {
++    Hands h;
++    // For one key, up to its lift.
++    h.tap(kShift);
++    assert(h.has(kShift));
++    h.down(kA);
++    assert(h.has(kShift));
++    h.up(kA);
++    assert(h.idle());
++
++    // The next key goes down first: without the shift.
++    h.tap(kShift), h.down(kA), h.down(kB);
++    assert(!h.has(kShift) && h.has(kA) && h.has(kB));
++    h.up(kA), h.up(kB);
++    assert(h.idle());
++
++    // Two of them for the same key.
++    h.tap(kCommand), h.tap(kShift);
++    assert(h.has(kCommand) && h.has(kShift));
++    h.tap(kA);
++    assert(h.idle());
++
++    // Tapped again: not for the next key.
++    h.tap(kShift), h.tap(kShift);
++    assert(h.idle());
++    // A tapped one that is then held belongs to the finger.
++    h.tap(kShift), h.down(kShift), h.tap(kA), h.tap(kB);
++    assert(h.has(kShift));
++    h.up(kShift);
++    assert(h.idle());
++
++    // The Globe key and caps lock are not the next key.
++    h.tap(kShift), h.tap(kTouchGlobe), h.tap(kTouchCapsLock);
++    assert(h.has(kShift));
++    h.tap(kA);
++    assert(h.idle());
++}
++
++static void testHeldModifiers() {
++    Hands h;
++    h.down(kShift), h.tap(kA), h.tap(kB);
++    assert(h.has(kShift));
++    h.up(kShift);  // short, but a key went down with it
++    assert(h.idle());
++
++    h.down(kShift), h.up(kShift, false);
++    assert(h.idle());
++
++    // Each shift is its own.
++    h.down(kShift), h.down(kRightShift), h.up(kShift, false);
++    assert(!h.has(kShift) && h.has(kRightShift));
++    h.up(kRightShift, false);
++    assert(h.idle());
++
++    // One held, one tapped: the tapped one goes with the key, the held one stays.
++    h.down(kOption), h.tap(kShift), h.tap(kA);
++    assert(h.has(kOption) && !h.has(kShift));
++    h.up(kOption);
++    assert(h.idle());
++}
++
++static void testFunctionKeys() {
++    Hands h;
++    // As on a MacBook: the brightness, the volume and so on by themselves, F1 with fn, the other way round with the user's setting.
++    for (unsigned n = 0; n < kTouchMediaCount; ++n) {
++        h.down(kTouchF1 + n);
++        assert(h.has(kTouchMedia + n) && !h.has(kTouchF1 + n));
++        h.up(kTouchF1 + n);
++        assert(h.idle());
++        h.down(kTouchGlobe), h.down(kTouchF1 + n);
++        assert(h.has(kTouchF1 + n) && !h.has(kTouchMedia + n));
++        h.up(kTouchF1 + n), h.up(kTouchGlobe);
++        assert(h.idle());
++    }
++    h.state.plainFunction = true;
++    h.down(kTouchF12);
++    assert(h.has(kTouchF12) && !h.has(kTouchMedia + 11));
++    h.up(kTouchF12);
++    // The setting outlives a release of all keys.
++    touch_release(&h.state);
++    assert(h.state.plainFunction);
++
++    const unsigned pairs[][2] = {{kTouchLeft, kTouchHome}, {kTouchRight, kTouchEnd}, {kTouchUp, kTouchPageUp}, {kTouchDown, kTouchPageDown},
++                                 {kTouchDelete, kTouchForwardDelete}, {kTouchReturn, kTouchEnter}};
++    for (const auto &[key, other] : pairs) {
++        // The key lifts as what it went down as, whichever finger leaves first.
++        h.down(kTouchGlobe), h.down(key), h.up(kTouchGlobe);
++        assert(h.has(other) && !h.has(key));
++        h.up(key);
++        assert(h.idle());
++        h.down(key), h.down(kTouchGlobe), h.up(key), h.up(kTouchGlobe);
++        assert(h.idle());
++    }
++    h.down(kTouchGlobe), h.down(kA);
++    assert(h.has(kA));
++    h.up(kA), h.up(kTouchGlobe);
++    assert(h.idle());
++}
++
++static void testRelease() {
++    Hands h;
++    h.down(kShift), h.down(kA);
++    const TouchReport none = {};
++    TouchReports out = touch_release(&h.state);
++    assert(out.count == 1 && !memcmp(&out.report[0], &none, sizeof(none)) && h.idle());
++    // Nothing more to say, also when the fingers that were on the keys lift.
++    assert(touch_release(&h.state).count == 0);
++    assert(touch_up(&h.state, keyOf(kA), true).count == 0 && touch_up(&h.state, keyOf(kShift), true).count == 0 && h.idle());
++}
++
++int main() {
++    testLayout();
++    testSize();
++    testDescriptor();
++    testKeys();
++    testTappedModifiers();
++    testHeldModifiers();
++    testFunctionKeys();
++    testRelease();
++    std::puts("touch keys PASS");
++    return 0;
++}
