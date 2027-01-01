@@ -1,0 +1,15 @@
+diff --git a/Platforms/Xiaomi/shengPkg/sheng.dsc b/Platforms/Xiaomi/shengPkg/sheng.dsc
+--- a/Platforms/Xiaomi/shengPkg/sheng.dsc
++++ b/Platforms/Xiaomi/shengPkg/sheng.dsc
+@@ -128,7 +128,11 @@
+   UniXNUPkg/Application/UniXNU/UniXNU.inf
+   UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
+   shengPkg/Drivers/ShengDisplayDepexDxe/ShengDisplayDepexDxe.inf
++!if $(TARGET) == DEBUG
++  # Debug-only on-screen log. The driver also paints two white bring-up markers, so release
++  # builds must leave it out as well as using the null debug library.
+   shengPkg/Drivers/ShengGopLogDxe/ShengGopLogDxe.inf
++!endif
+   shengPkg/Drivers/ShengBootMemoryDxe/ShengBootMemoryDxe.inf
+   UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
+   shengPkg/Drivers/ShengKeyInputDxe/ShengKeyInputDxe.inf

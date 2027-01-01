@@ -192,6 +192,13 @@ jobs:
           git -C UniXNU/drivers/AppleKeyStoreState diff --stat
           git -C device diff --stat
 
+      - name: disable UEFI on-screen debug log
+        run: |
+          git -C uefi-sheng apply --check "$GITHUB_WORKSPACE/tools/sheng-uefi-no-debug.patch"
+          git -C uefi-sheng apply "$GITHUB_WORKSPACE/tools/sheng-uefi-no-debug.patch"
+          grep -q 'TARGET) == DEBUG' uefi-sheng/Platforms/Xiaomi/shengPkg/sheng.dsc
+          git -C uefi-sheng diff --stat
+
       - name: select Xcode
         run: |
           XCODE_DEV=""
@@ -379,6 +386,7 @@ jobs:
             --gpu-backend native
             --unixnu ../UniXNU
             --uefi ../uefi-sheng
+            --target RELEASE
           )
           if [ "$USES_SEED" = true ] && [ "$INIT_DATA" = true ]; then
             args+=(--init-data)
