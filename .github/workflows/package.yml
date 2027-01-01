@@ -56,12 +56,16 @@ on:
         description: "Required SHA-256 when data_seed_url is supplied"
         type: string
         default: ""
+      build_variant:
+        description: "Optional label for parallel dispatches from one branch (concurrency group suffix)"
+        type: string
+        default: "default"
 
 permissions:
   contents: read
 
 concurrency:
-  group: package-${{ github.ref }}-${{ inputs.os }}-${{ inputs.page_size }}
+  group: package-${{ github.ref }}-${{ inputs.os }}-${{ inputs.page_size }}-${{ inputs.build_variant }}
   cancel-in-progress: true
 
 jobs:
@@ -92,8 +96,8 @@ jobs:
               echo "main"
             fi
           }
-          UNIXNU_REF=$(resolve_ref "UniXNU/UniXNU" "${INPUT_UNIXNU_REF:-0f4949e0e7edfdda2d2484a9bd519c00f40348d9}")
-          NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "f9a06cd3717fbd02f7771cde95ddc029b1f439ac")
+          UNIXNU_REF=$(resolve_ref "UniXNU/UniXNU" "${INPUT_UNIXNU_REF:-061e9f2b7545d7fbe5771ced7fb11b8daef902b6}")
+          NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "2ff51c48d99817a3ae586108388e8a3af4cd219b")
           EFFECTIVE_PAGE="$PAGE_INPUT"
           case "$OS_INPUT" in
             macos)
@@ -181,22 +185,10 @@ jobs:
           grep -q "userland/osk" device/porting.toml
           git -C device diff --stat
 
-      - name: select latest AppleKeyStoreState per-user keybag revision
+      - name: verify stable AppleKeyStoreState per-user keybag revision
         run: |
           AKS=UniXNU/drivers/AppleKeyStoreState
-          git -C "$AKS" fetch --depth 1 origin main
-          git -C "$AKS" checkout --detach FETCH_HEAD
           test "$(git -C "$AKS" rev-parse HEAD)" = 25b0619fcd700be9e3d0289c7a6b7404a6f69df5
-          python3 - <<'PY'
-          from pathlib import Path
-          path = Path('UniXNU/components.toml')
-          text = path.read_text()
-          old = 'f08daaacce161c5eb462c5fc29fc3aded248e1a9'
-          new = '25b0619fcd700be9e3d0289c7a6b7404a6f69df5'
-          if text.count(old) != 1:
-              raise SystemExit('expected exactly one old AppleKeyStoreState revision')
-          path.write_text(text.replace(old, new))
-          PY
           grep -q 'revision = "25b0619' UniXNU/components.toml
           grep -q 'perUserKeybagEnabled' "$AKS/NativeKeyStoreEvents.cpp"
 
@@ -223,6 +215,14 @@ jobs:
           git -C device apply --check "$GITHUB_WORKSPACE/tools/sheng-board-quiet-kernel.patch"
           git -C device apply "$GITHUB_WORKSPACE/tools/sheng-board-quiet-kernel.patch"
           grep -q '"debug=0"' device/board.toml
+          git -C device diff --stat
+
+      - name: enable platform sleep and disable kernel UFS logging
+        run: |
+          git -C device apply --check "$GITHUB_WORKSPACE/tools/sheng-board-stable-sleep-silent.patch"
+          git -C device apply "$GITHUB_WORKSPACE/tools/sheng-board-stable-sleep-silent.patch"
+          grep -q '"platform-sleep=1"' device/board.toml
+          grep -q '"log=0"' device/board.toml
           git -C device diff --stat
 
       - name: select Xcode
