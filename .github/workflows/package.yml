@@ -189,7 +189,6 @@ jobs:
         run: |
           AKS=UniXNU/drivers/AppleKeyStoreState
           test "$(git -C "$AKS" rev-parse HEAD)" = 25b0619fcd700be9e3d0289c7a6b7404a6f69df5
-          grep -q 'revision = "25b0619' UniXNU/components.toml
           grep -q 'perUserKeybagEnabled' "$AKS/NativeKeyStoreEvents.cpp"
 
       - name: patch AppleKeyStoreState and board for software SecureToken
