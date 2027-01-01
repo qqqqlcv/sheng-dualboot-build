@@ -244,25 +244,13 @@ jobs:
           grep -q 'publishCoverAttached' device/package/KeyboardProbe.cpp
           git -C device diff --stat
 
-      - name: patch AppleKeyStoreState and board for software SecureToken
+      - name: verify AppleKeyStoreState per-user keybag revision
         run: |
-          git -C overrides/AppleKeyStoreState apply --check "$GITHUB_WORKSPACE/tools/sheng-aks-securetoken.patch"
-          git -C overrides/AppleKeyStoreState apply "$GITHUB_WORKSPACE/tools/sheng-aks-securetoken.patch"
-          grep -q 'NativeKeyStoreSecureToken.h' overrides/AppleKeyStoreState/NativeKeyStoreEvents.cpp
-          python3 - <<'PY'
-          from pathlib import Path
-          import tomllib
-          path = Path('device/board.toml')
-          text = path.read_text()
-          marker = '["os_overrides"."macos-27.3-26C5035r"."adt"."defaults"."u32"]'
-          if marker not in text:
-              text += '\n' + marker + '\n"no-effaceable-storage" = 1\n'
-          path.write_text(text)
-          tomllib.loads(path.read_text())
-          PY
-          grep -q 'no-effaceable-storage' device/board.toml
-          git -C overrides/AppleKeyStoreState diff --stat
-          git -C device diff --stat
+          test "$(git -C overrides/AppleKeyStoreState rev-parse HEAD)" = 25b0619fcd700be9e3d0289c7a6b7404a6f69df5
+          grep -q 'perUserKeybagEnabled' overrides/AppleKeyStoreState/NativeKeyStoreEvents.cpp
+          test ! -e overrides/AppleKeyStoreState/NativeKeyStoreSecureToken.h
+          ! grep -q '#include "NativeKeyStoreSecureToken.h"' overrides/AppleKeyStoreState/NativeKeyStoreEvents.cpp
+          ! grep -q 'no-effaceable-storage' device/board.toml
 
       - name: disable UEFI on-screen debug log
         run: |
