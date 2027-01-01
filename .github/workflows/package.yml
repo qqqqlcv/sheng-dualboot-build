@@ -153,8 +153,10 @@ jobs:
       - name: Initialize device submodules, substituting public ShengUfs
         run: |
           git -C device submodule init
-          mapfile -t sm < <(git -C device config -f .gitmodules --get-regexp 'path' | awk '{print $2}' | grep -v '^drivers/ShengUfs$')
-          git -C device submodule update --init --recursive -- "${sm[@]}"
+          for p in $(git -C device config -f .gitmodules --get-regexp 'path' | awk '{print $2}'); do
+            if [ "$p" = "drivers/ShengUfs" ]; then continue; fi
+            git -C device submodule update --init --recursive -- "$p"
+          done
           rm -rf device/drivers/ShengUfs
           git clone --quiet --depth 1 --branch huanmeng/main https://github.com/zus12873/ShengUfs.git device/drivers/ShengUfs
           test "$(git -C device/drivers/ShengUfs rev-parse HEAD)" = 05f05fde03e9f82c160ceceb044531f4a91bde0b
