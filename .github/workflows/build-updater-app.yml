@@ -1,7 +1,8 @@
 name: build-unixnu-updater
 
 # Builds the Swift/AppKit graphical client from zus12873/UniXNU-Updater at a pinned commit.
-# No upstream modification: source is checked out read-only, then compiled on an Apple Silicon runner.
+# The shipping app is cross-compiled for arm64 macOS 13+. Swift host tests run as a native
+# x86_64 build of the same source on the available Intel runner.
 
 on:
   workflow_dispatch:
@@ -11,7 +12,7 @@ permissions:
 
 jobs:
   build-updater:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
       - name: Check out UniXNU-Updater at pinned commit
@@ -31,7 +32,7 @@ jobs:
           xcodebuild -version
           python3 --version
 
-      - name: Build and sign UniXNU Updater.app
+      - name: Build and sign UniXNU Updater.app (arm64)
         working-directory: updater
         run: |
           set -euo pipefail
@@ -42,6 +43,8 @@ jobs:
           test -x "$APP/Contents/MacOS/UniXNU Updater"
           file "$APP/Contents/MacOS/UniXNU Updater"
           codesign --verify --deep --strict --verbose=2 "$APP"
+          lipo -archs "$APP/Contents/MacOS/UniXNU Updater" | tee dist/ARCH.txt
+          test "$(lipo -archs "$APP/Contents/MacOS/UniXNU Updater" | tr -d '[:space:]')" = "arm64"
           echo "=== embedded default configuration ==="
           cat "$APP/Contents/Resources/config.json"
           ditto -c -k --norsrc --keepParent "$APP" "dist/UniXNU-Updater-App-1.1.0.zip"
@@ -56,10 +59,32 @@ jobs:
           path: |
             updater/dist/UniXNU-Updater-App-1.1.0.zip
             updater/dist/SHA256SUMS.txt
+            updater/dist/ARCH.txt
           if-no-files-found: error
 
+      - name: Build native x86_64 test copy of the same source
+        run: |
+          set -euo pipefail
+          cp -R updater updater-x86
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('updater-x86/gui/build-app.sh')
+          s = p.read_text()
+          old = 'TARGET="arm64-apple-macos13.0"'
+          assert s.count(old) == 1, 'build target anchor changed'
+          p.write_text(s.replace(old, 'TARGET="x86_64-apple-macos13.0"'))
+          p = Path('updater-x86/tests/test_ota_acceptance.py')
+          s = p.read_text()
+          old = '"-target", "arm64-apple-macos13.0",'
+          assert s.count(old) == 1, 'test compile target anchor changed'
+          p.write_text(s.replace(old, '"-target", "x86_64-apple-macos13.0",'))
+          PY
+          cd updater-x86
+          ./gui/build-app.sh
+          lipo -archs "gui/build/UniXNU Updater.app/Contents/MacOS/UniXNU Updater"
+
       - name: Run offline host tests
-        working-directory: updater
+        working-directory: updater-x86
         env:
           OTA_TEST_USE_SYNTHETIC: '1'
         run: |
@@ -80,5 +105,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: UniXNU-Updater-test-logs
-          path: updater/test-logs
+          path: updater-x86/test-logs
           if-no-files-found: ignore
