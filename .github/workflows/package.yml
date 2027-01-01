@@ -181,6 +181,17 @@ jobs:
           grep -q "userland/osk" device/porting.toml
           git -C device diff --stat
 
+      - name: patch AppleKeyStoreState and board for software SecureToken
+        run: |
+          git -C UniXNU/drivers/AppleKeyStoreState apply --check "$GITHUB_WORKSPACE/tools/sheng-aks-securetoken.patch"
+          git -C UniXNU/drivers/AppleKeyStoreState apply "$GITHUB_WORKSPACE/tools/sheng-aks-securetoken.patch"
+          git -C device apply --check "$GITHUB_WORKSPACE/tools/sheng-board-securetoken.patch"
+          git -C device apply "$GITHUB_WORKSPACE/tools/sheng-board-securetoken.patch"
+          grep -q 'NativeKeyStoreSecureToken.h' UniXNU/drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp
+          grep -q 'no-effaceable-storage' device/board.toml
+          git -C UniXNU/drivers/AppleKeyStoreState diff --stat
+          git -C device diff --stat
+
       - name: select Xcode
         run: |
           XCODE_DEV=""

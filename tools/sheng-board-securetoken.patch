@@ -1,0 +1,17 @@
+diff --git a/board.toml b/board.toml
+--- a/board.toml
++++ b/board.toml
+@@ -297,6 +297,13 @@
+ # SoftwareAES and ShengHidInput are compiled against the 26C5035r fixtures inside build-gop-legacy-display-27.py.
+ "ShengHidInput" = "build-gop-legacy-display-27.py"
+ "SoftwareAES" = "build-gop-legacy-display-27.py"
++
++# macOS only: iPadOS keeps its existing keybag behavior.
++["os_overrides"."macos-27.3-26C5035r"."adt"."defaults"."u32"]
++# No SEP or effaceable storage. apfs.kext then wraps the container keybag with its built-in key;
++# without this APFSVolumeSetUnlockRecord fails, so opendirectoryd cannot create the account's
++# SecureToken and rejects password changes with "your system administrator does not allow".
++"no-effaceable-storage" = 1
+ 
+ ["os_overrides"."macos-27.3-26C5035r"."payload"]
+ "timeout" = 1
