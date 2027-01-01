@@ -105,8 +105,8 @@ jobs:
               echo "main"
             fi
           }
-          UNIXNU_REF=$(resolve_ref "UniXNU/UniXNU" "${INPUT_UNIXNU_REF:-061e9f2b7545d7fbe5771ced7fb11b8daef902b6}")
-          NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "${INPUT_NATIVEMETAL_REF:-2ff51c48d99817a3ae586108388e8a3af4cd219b}")
+          UNIXNU_REF=ea5c9467c1eba20b6065a8d263f3dfb33a2b89f7
+          NATIVEMETAL_REF=945b01412d02930ef6b06cb7f7a6a8249ee639e4
           EFFECTIVE_PAGE="$PAGE_INPUT"
           case "$OS_INPUT" in
             macos)
@@ -143,30 +143,80 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
-      - name: Check out latest UniXNU-sheng
+      - name: Check out zus12873 UniXNU-sheng (feat/sync-20261226)
         uses: actions/checkout@v4
         with:
-          repository: UniXNU/UniXNU-sheng
-          ref: d08f67e108e3a123ad42b42c308fbc417da20951
+          repository: zus12873/UniXNU-sheng
+          ref: f6bc7fbded9bd43c56a21557ba4309f703859377
           path: device
-          submodules: recursive
+          submodules: false
+      - name: Initialize device submodules, substituting public ShengUfs
+        run: |
+          git -C device submodule init
+          for p in $(git -C device config -f .gitmodules --get-regexp 'path' | awk '{print $2}'); do
+            if [ "$p" = "drivers/ShengUfs" ]; then continue; fi
+            git -C device submodule update --init --recursive -- "$p"
+          done
+          rm -rf device/drivers/ShengUfs
+          git clone --quiet --depth 1 --branch huanmeng/main https://github.com/zus12873/ShengUfs.git device/drivers/ShengUfs
+          test "$(git -C device/drivers/ShengUfs rev-parse HEAD)" = 05f05fde03e9f82c160ceceb044531f4a91bde0b
       - uses: actions/checkout@v4
         with:
-          repository: UniXNU/UniXNU
-          ref: ${{ steps.refs.outputs.unixnu_ref }}
+          repository: zus12873/UniXNU
+          ref: ea5c9467c1eba20b6065a8d263f3dfb33a2b89f7
           path: UniXNU
           submodules: recursive
       - uses: actions/checkout@v4
         with:
-          repository: UniXNU/NativeMetal
-          ref: ${{ steps.refs.outputs.nativemetal_ref }}
+          repository: zus12873/NativeMetal
+          ref: 945b01412d02930ef6b06cb7f7a6a8249ee639e4
           path: NativeMetal
       - uses: actions/checkout@v4
         with:
-          repository: UniXNU/uefi-sheng
-          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          repository: zus12873/uefi-sheng
+          ref: 259f92d74f14ff0fadb9cf16f95787da4f9ac39e
           path: uefi-sheng
           submodules: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zus12873/Adreno740
+          ref: c93629d8d5370a856abf6250d095b3f162a1ac4e
+          path: overrides/Adreno740
+      - uses: actions/checkout@v4
+        with:
+          repository: zus12873/GopFramebuffer
+          ref: 19395dfd7380ee9cff03aab81014cd53ff794fb3
+          path: overrides/GopFramebuffer
+      - uses: actions/checkout@v4
+        with:
+          repository: zus12873/ArmDTPlatform
+          ref: 0ad6457f0da4867e402c65dba9eb990092d35507
+          path: overrides/ArmDTPlatform
+      - uses: actions/checkout@v4
+        with:
+          repository: zus12873/QcomDwc3
+          ref: cea6ab39ae792ce433e1e947c4e7f5148f903cd3
+          path: overrides/QcomDwc3
+      - uses: actions/checkout@v4
+        with:
+          repository: zus12873/Ath12kWifi
+          ref: 3c88f01029792fe5850d53aa4835265b0e166ff1
+          path: overrides/Ath12kWifi
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/QcomIris
+          ref: d037ff989b174053979275f0cb444811fa397c86
+          path: overrides/QcomIris
+      - uses: actions/checkout@v4
+        with:
+          repository: zus12873/UniXNU-sm8550-common
+          ref: e19e322af16b46167c29ea756c4f401edacb433c
+          path: overrides/UniXNU-sm8550-common
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/AppleKeyStoreState
+          ref: 25b0619fcd700be9e3d0289c7a6b7404a6f69df5
+          path: overrides/AppleKeyStoreState
 
       - name: patch UniXNU-sheng for unixnu partition
         id: dualpatches
@@ -186,70 +236,56 @@ jobs:
           fi
           python3 tools/patch_unixnu_sheng.py "${args[@]}"
 
-      - name: patch UniXNU-sheng for the on-screen keyboard
+      - name: patch UniXNU-sheng for the on-screen keyboard (zus tree)
         run: |
-          git -C device apply --check "$GITHUB_WORKSPACE/tools/sheng-osk-port.patch"
-          git -C device apply "$GITHUB_WORKSPACE/tools/sheng-osk-port.patch"
+          git -C device apply --check "$GITHUB_WORKSPACE/tools/sheng-osk-port-zus.patch"
+          git -C device apply "$GITHUB_WORKSPACE/tools/sheng-osk-port-zus.patch"
           test -f device/userland/osk/unixnu-osk.m
-          grep -q "userland/osk" device/porting.toml
+          grep -q 'publishCoverAttached' device/package/KeyboardProbe.cpp
           git -C device diff --stat
 
-      - name: ensure newest AppleKeyStoreState per-user keybag revision
+      - name: verify AppleKeyStoreState per-user keybag revision
         run: |
-          AKS=UniXNU/drivers/AppleKeyStoreState
-          target=25b0619fcd700be9e3d0289c7a6b7404a6f69df5
-          if [ "$(git -C "$AKS" rev-parse HEAD)" != "$target" ]; then
-            git -C "$AKS" fetch --depth 1 origin main
-            git -C "$AKS" checkout --detach FETCH_HEAD
-          fi
-          test "$(git -C "$AKS" rev-parse HEAD)" = "$target"
-          python3 - <<'PY'
-          from pathlib import Path
-          path = Path('UniXNU/components.toml')
-          text = path.read_text()
-          old = 'f08daaacce161c5eb462c5fc29fc3aded248e1a9'
-          new = '25b0619fcd700be9e3d0289c7a6b7404a6f69df5'
-          if old in text:
-              text = text.replace(old, new)
-              path.write_text(text)
-          if new not in text:
-              raise SystemExit('AppleKeyStoreState revision is not 25b0619')
-          PY
-          grep -q 'perUserKeybagEnabled' "$AKS/NativeKeyStoreEvents.cpp"
-
-      - name: patch AppleKeyStoreState and board for software SecureToken
-        run: |
-          git -C UniXNU/drivers/AppleKeyStoreState apply --check "$GITHUB_WORKSPACE/tools/sheng-aks-securetoken.patch"
-          git -C UniXNU/drivers/AppleKeyStoreState apply "$GITHUB_WORKSPACE/tools/sheng-aks-securetoken.patch"
-          git -C device apply --check "$GITHUB_WORKSPACE/tools/sheng-board-securetoken.patch"
-          git -C device apply "$GITHUB_WORKSPACE/tools/sheng-board-securetoken.patch"
-          grep -q 'NativeKeyStoreSecureToken.h' UniXNU/drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp
-          grep -q 'no-effaceable-storage' device/board.toml
-          git -C UniXNU/drivers/AppleKeyStoreState diff --stat
-          git -C device diff --stat
+          test "$(git -C overrides/AppleKeyStoreState rev-parse HEAD)" = 25b0619fcd700be9e3d0289c7a6b7404a6f69df5
+          grep -q 'perUserKeybagEnabled' overrides/AppleKeyStoreState/NativeKeyStoreEvents.cpp
+          test ! -e overrides/AppleKeyStoreState/NativeKeyStoreSecureToken.h
+          ! grep -q '#include "NativeKeyStoreSecureToken.h"' overrides/AppleKeyStoreState/NativeKeyStoreEvents.cpp
+          ! grep -q 'no-effaceable-storage' device/board.toml
 
       - name: disable UEFI on-screen debug log
         run: |
-          git -C uefi-sheng apply --check "$GITHUB_WORKSPACE/tools/sheng-uefi-no-debug.patch"
-          git -C uefi-sheng apply "$GITHUB_WORKSPACE/tools/sheng-uefi-no-debug.patch"
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('uefi-sheng/Platforms/Xiaomi/shengPkg/sheng.dsc')
+          text = path.read_text()
+          line = '  shengPkg/Drivers/ShengGopLogDxe/ShengGopLogDxe.inf\n'
+          if 'TARGET) == DEBUG' not in text:
+              assert text.count(line) == 1
+              text = text.replace(line, '!if $(TARGET) == DEBUG\n' + line + '!endif\n')
+              path.write_text(text)
+          PY
           grep -q 'TARGET) == DEBUG' uefi-sheng/Platforms/Xiaomi/shengPkg/sheng.dsc
-          git -C uefi-sheng diff --stat
 
       - name: disable kernel debug output on macOS
         run: |
-          git -C device apply --check "$GITHUB_WORKSPACE/tools/sheng-board-quiet-kernel.patch"
-          git -C device apply "$GITHUB_WORKSPACE/tools/sheng-board-quiet-kernel.patch"
+          python3 - <<'PY'
+          from pathlib import Path
+          import tomllib
+          path = Path('device/board.toml')
+          lines = path.read_text().splitlines(keepends=True)
+          changed = 0
+          for i, line in enumerate(lines):
+              if line.lstrip().startswith('"kernel_args" = [') and '"aks-keybag=1"' in line:
+                  new = line.replace('"debug=0x14e"', '"debug=0"', 1).replace('"log=1"', '"log=0"', 1)
+                  if new != line:
+                      lines[i] = new
+                      changed += 1
+          assert changed == 1, changed
+          path.write_text(''.join(lines))
+          tomllib.loads(path.read_text())
+          PY
           grep -q '"debug=0"' device/board.toml
-          git -C device diff --stat
-
-      - name: enable platform sleep and disable kernel UFS logging
-        if: inputs.sleep_silent == 'yes'
-        run: |
-          git -C device apply --check "$GITHUB_WORKSPACE/tools/sheng-board-stable-sleep-silent.patch"
-          git -C device apply "$GITHUB_WORKSPACE/tools/sheng-board-stable-sleep-silent.patch"
-          grep -q '"platform-sleep=1"' device/board.toml
           grep -q '"log=0"' device/board.toml
-          git -C device diff --stat
 
       - name: select Xcode
         run: |
@@ -426,6 +462,7 @@ jobs:
           PAGE_SIZE: ${{ steps.refs.outputs.effective_page }}
           RAM_TARGET: ${{ inputs.ram }}
           USES_SEED: ${{ steps.refs.outputs.uses_seed }}
+          UNIXNU_BOOT_MENU_THEME: oc-like
         run: |
           if [ -z "$UNIXNU_LAB_PASSWORD" ]; then
             export UNIXNU_LAB_PASSWORD="password"
@@ -439,6 +476,18 @@ jobs:
             --unixnu ../UniXNU
             --uefi ../uefi-sheng
             --target RELEASE
+            --kernel-arg gpu-acd=1
+            --kernel-arg gpu-ifpc=1
+            --kernel-arg dpu-layers=1
+            --local-module "Adreno740=$GITHUB_WORKSPACE/overrides/Adreno740"
+            --local-module "GopFramebuffer=$GITHUB_WORKSPACE/overrides/GopFramebuffer"
+            --local-module "ArmDTPlatform=$GITHUB_WORKSPACE/overrides/ArmDTPlatform"
+            --local-module "QcomDwc3=$GITHUB_WORKSPACE/overrides/QcomDwc3"
+            --local-module "Ath12kWifi=$GITHUB_WORKSPACE/overrides/Ath12kWifi"
+            --local-module "QcomIris=$GITHUB_WORKSPACE/overrides/QcomIris"
+            --local-module "ShengUfs=$GITHUB_WORKSPACE/device/drivers/ShengUfs"
+            --local-module "AppleKeyStoreState=$GITHUB_WORKSPACE/overrides/AppleKeyStoreState"
+            --local-module "kit:Sm8550Platform=$GITHUB_WORKSPACE/overrides/UniXNU-sm8550-common/kits/Sm8550Platform"
           )
           if [ "$USES_SEED" = true ] && [ "$INIT_DATA" = true ]; then
             args+=(--init-data)
