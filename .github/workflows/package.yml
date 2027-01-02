@@ -56,6 +56,10 @@ on:
         description: "Optional 8-hex-digit platform seed (empty: secret UNIXNU_UNIQUE_CHIP_ID, else default 00000001)"
         type: string
         default: ""
+      data_seed_key_seed:
+        description: "Optional 8-hex seed for the preserved Data seed cache key (empty: use unique_chip_id)"
+        type: string
+        default: ""
       data_seed_url:
         description: "Optional original data.dbr URL for an existing installation; otherwise use the saved cache"
         type: string
@@ -346,12 +350,18 @@ jobs:
         id: seed-key
         env:
           INPUT_SEED: ${{ inputs.unique_chip_id }}
+          INPUT_CACHE_SEED: ${{ inputs.data_seed_key_seed }}
           SECRET_SEED: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
           INPUT_DATA_GIB: ${{ steps.dualpatches.outputs.data_gib }}
         run: |
           SEED="${INPUT_SEED:-${SECRET_SEED:-00000001}}"
           if ! [[ "$SEED" =~ ^[0-9a-fA-F]{8}$ ]]; then
             echo "unique_chip_id / UNIXNU_UNIQUE_CHIP_ID must be 8 hex digits, got '$SEED'" >&2
+            exit 1
+          fi
+          CACHE_SEED="${INPUT_CACHE_SEED:-$SEED}"
+          if ! [[ "$CACHE_SEED" =~ ^[0-9a-fA-F]{8}$ ]]; then
+            echo "data_seed_key_seed must be 8 hex digits, got '$CACHE_SEED'" >&2
             exit 1
           fi
           if [ -n "$INPUT_DATA_GIB" ] && ! [[ "$INPUT_DATA_GIB" =~ ^[1-9][0-9]*$ ]]; then
@@ -361,12 +371,13 @@ jobs:
           if [ -z "$INPUT_SEED" ] && [ -z "$SECRET_SEED" ]; then
             echo "::notice::Using public default platform seed 00000001 (aks-data-identity=2 generates a unique AKS identity per device on first boot)."
           fi
-          python3 - "$SEED" <<'PY'
+          python3 - "$SEED" "$CACHE_SEED" <<'PY'
           import hashlib, os, sys
           seed = sys.argv[1].lower()
+          cache_seed = sys.argv[2].lower()
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
               out.write('seed=' + seed + '\n')
-              out.write('key=data-seed-v3-' + hashlib.sha256(seed.encode()).hexdigest()[:16] + '\n')
+              out.write('key=data-seed-v3-' + hashlib.sha256(cache_seed.encode()).hexdigest()[:16] + '\n')
           PY
 
       - uses: actions/cache@v4
